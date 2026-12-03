@@ -1,0 +1,7 @@
+.DS_Store
+*.log
+*.swp
+.build/
+native/.build/
+native/build/
+native/RustCore/target/

@@ -1,0 +1,716 @@
+import AppKit
+import CEtchNativeSupport
+import CoreGraphics
+import CoreVideo
+import Foundation
+import ImageIO
+
+public enum NativeCaptureError: LocalizedError {
+    case failed(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .failed(let message): message
+        }
+    }
+}
+
+public struct NativePasteboardPayload: Sendable {
+    public let png: Data
+    public let tiff: Data
+
+    public init(png: Data, tiff: Data) {
+        self.png = png
+        self.tiff = tiff
+    }
+}
+
+private func nativeError(_ value: UnsafeMutablePointer<CChar>?) -> String {
+    guard let value else { return "原生操作失败" }
+    defer { etch_capture_error_free(value) }
+    return String(cString: value)
+}
+
+extension CGColorSpace {
+    static let etchDeviceRGB = CGColorSpaceCreateDeviceRGB()
+}
+
+extension CGBitmapInfo {
+    static let etchRGBA = CGBitmapInfo(
+        rawValue: CGImageAlphaInfo.premultipliedLast.rawValue
+            | CGBitmapInfo.byteOrder32Big.rawValue
+    )
+}
+
+public enum NativeImage {
+    public static func prewarmCapture() {
+        guard #available(macOS 15.2, *), preflightPermission() else { return }
+        _ = try? capture(rect: CGRect(x: 0, y: 0, width: 8, height: 8))
+    }
+
+    public static func capture(rect: CGRect) throws -> EtchImage {
+        try captureResult(fallbackOnUnsupported: { try legacyCapture(rect: rect) }) { result in
+            etch_capture_rect_rgba(
+                rect.origin.x,
+                rect.origin.y,
+                rect.width,
+                rect.height,
+                result
+            )
+        }
+    }
+
+    static func captureBelowWindow(
+        rect: CGRect,
+        windowNumber: Int
+    ) throws -> EtchImage {
+        try captureResult { result in
+            etch_capture_rect_below_window_rgba(
+                rect.origin.x,
+                rect.origin.y,
+                rect.width,
+                rect.height,
+                UInt32(max(0, windowNumber)),
+                result
+            )
+        }
+    }
+
+    static func captureProbe(rect: CGRect) throws -> EtchImage {
+        try captureResult { result in
+            etch_capture_rect_live_rgba(
+                rect.origin.x,
+                rect.origin.y,
+                rect.width,
+                rect.height,
+                result
+            )
+        }
+    }
+
+    static func captureExcludingOwnWindows(rect: CGRect) throws -> EtchImage {
+        let anchor = etch_top_own_window_id()
+        return try captureResult { result in
+            etch_capture_rect_below_window_rgba(
+                rect.origin.x,
+                rect.origin.y,
+                rect.width,
+                rect.height,
+                anchor,
+                result
+            )
+        }
+    }
+
+    static func captureWindow(_ windowID: UInt32, rect: CGRect) throws -> EtchImage {
+        try captureResult { result in
+            etch_capture_rect_window_rgba(
+                windowID,
+                rect.origin.x,
+                rect.origin.y,
+                rect.width,
+                rect.height,
+                result
+            )
+        }
+    }
+
+    private static func captureResult(
+        fallbackOnUnsupported: (() throws -> EtchImage)? = nil,
+        _ invoke: (UnsafeMutablePointer<EtchCaptureResult>) -> Int32
+    ) throws -> EtchImage {
+        var result = EtchCaptureResult()
+        let status = invoke(&result)
+        guard status == 0, let pixels = result.pixels else {
+            let message = nativeError(result.error)
+            result.error = nil
+            etch_capture_result_free(&result)
+            if status == -2, let fallbackOnUnsupported {
+                return try fallbackOnUnsupported()
+            }
+            throw NativeCaptureError.failed(message)
+        }
+        return try image(from: result, pixels: pixels)
+    }
+
+    static func captureSignature(rect: CGRect) throws -> UInt64 {
+        var signature: UInt64 = 0
+        var error: UnsafeMutablePointer<CChar>?
+        let status = etch_capture_region_signature(
+            rect.origin.x,
+            rect.origin.y,
+            rect.width,
+            rect.height,
+            &signature,
+            &error
+        )
+        if status != 0 {
+            throw NativeCaptureError.failed(nativeError(error))
+        }
+        return signature
+    }
+
+    static func signature(of image: EtchImage) -> UInt64 {
+        let width = 32
+        let height = 32
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        pixels.withUnsafeMutableBytes { raw in
+            guard let context = CGContext(
+                data: raw.baseAddress,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width * 4,
+                space: CGColorSpace.etchDeviceRGB,
+                bitmapInfo: CGBitmapInfo.etchRGBA.rawValue
+            ) else { return }
+            context.interpolationQuality = .low
+            context.draw(
+                image.cgImage,
+                in: CGRect(
+                    x: 0,
+                    y: 0,
+                    width: CGFloat(width),
+                    height: CGFloat(height)
+                )
+            )
+        }
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        for byte in pixels {
+            hash ^= UInt64(byte)
+            hash &*= 1_099_511_628_211
+        }
+        return hash
+    }
+
+    static func resized(
+        _ image: EtchImage,
+        width: UInt32,
+        height: UInt32
+    ) -> EtchImage? {
+        guard width > 0, height > 0 else { return nil }
+        if image.width == width, image.height == height {
+            return image
+        }
+        let rowBytes = Int(width) * 4
+        var data = Data(count: rowBytes * Int(height))
+        let drew = data.withUnsafeMutableBytes {
+            (raw: UnsafeMutableRawBufferPointer) -> Bool in
+            guard let context = CGContext(
+                data: raw.baseAddress,
+                width: Int(width),
+                height: Int(height),
+                bitsPerComponent: 8,
+                bytesPerRow: rowBytes,
+                space: CGColorSpace.etchDeviceRGB,
+                bitmapInfo: CGBitmapInfo.etchRGBA.rawValue
+            ) else {
+                return false
+            }
+            context.interpolationQuality = .high
+            context.setBlendMode(.copy)
+            context.draw(
+                image.cgImage,
+                in: CGRect(
+                    x: 0,
+                    y: 0,
+                    width: CGFloat(width),
+                    height: CGFloat(height)
+                )
+            )
+            return true
+        }
+        guard drew else { return nil }
+        return RustStitcher.makeImage(
+            data: data,
+            width: width,
+            height: height
+        )
+    }
+
+    public static func displayImage(
+        _ image: CGImage,
+        maxDimension: Int = 2048
+    ) -> CGImage {
+        guard maxDimension > 0,
+              max(image.width, image.height) > maxDimension
+        else { return image }
+        let scale = CGFloat(maxDimension)
+            / CGFloat(max(image.width, image.height))
+        let width = max(1, Int((CGFloat(image.width) * scale).rounded()))
+        let height = max(1, Int((CGFloat(image.height) * scale).rounded()))
+        guard let context = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: CGColorSpace.etchDeviceRGB,
+            bitmapInfo: CGBitmapInfo.etchRGBA.rawValue
+        ) else { return image }
+        context.interpolationQuality = .high
+        context.setBlendMode(.copy)
+        context.draw(
+            image,
+            in: CGRect(x: 0, y: 0, width: width, height: height)
+        )
+        return context.makeImage() ?? image
+    }
+
+    private static func image(
+        from result: EtchCaptureResult,
+        pixels: UnsafeMutablePointer<UInt8>
+    ) throws -> EtchImage {
+        let data = Data(
+            bytesNoCopy: pixels,
+            count: result.length,
+            deallocator: .free
+        )
+        let width = result.width
+        let height = result.height
+        var released = result
+        released.pixels = nil
+        released.length = 0
+        etch_capture_result_free(&released)
+        guard let image = RustStitcher.makeImage(
+            data: data,
+            width: width,
+            height: height
+        ) else {
+            throw NativeCaptureError.failed("无法创建截图图像")
+        }
+        return image
+    }
+
+    public static func writePNG(_ image: EtchImage, to path: String) throws {
+        var error: UnsafeMutablePointer<CChar>?
+        let status = image.rgba.withUnsafeBytes { raw in
+            path.withCString {
+                etch_image_write_rgba_png(
+                    $0,
+                    raw.bindMemory(to: UInt8.self).baseAddress,
+                    raw.count,
+                    image.width,
+                    image.height,
+                    &error
+                )
+            }
+        }
+        if status != 0 {
+            throw NativeCaptureError.failed(nativeError(error))
+        }
+    }
+
+    public static func copyToPasteboard(_ image: EtchImage) throws {
+        var error: UnsafeMutablePointer<CChar>?
+        let status = image.rgba.withUnsafeBytes { raw in
+            etch_image_copy_rgba_to_pasteboard(
+                raw.bindMemory(to: UInt8.self).baseAddress,
+                raw.count,
+                image.width,
+                image.height,
+                &error
+            )
+        }
+        if status != 0 {
+            throw NativeCaptureError.failed(nativeError(error))
+        }
+    }
+
+    public static func makePasteboardPayload(
+        _ image: EtchImage
+    ) throws -> NativePasteboardPayload {
+        NativePasteboardPayload(
+            png: try encodedData(image.cgImage, type: "public.png"),
+            tiff: try encodedData(image.cgImage, type: "public.tiff")
+        )
+    }
+
+    public static func writeToPasteboard(
+        _ payload: NativePasteboardPayload
+    ) throws {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        guard pasteboard.setData(payload.png, forType: .png),
+              pasteboard.setData(payload.tiff, forType: .tiff)
+        else {
+            throw NativeCaptureError.failed("无法写入系统剪贴板")
+        }
+    }
+
+    private static func encodedData(
+        _ image: CGImage,
+        type: String
+    ) throws -> Data {
+        let data = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(
+            data,
+            type as CFString,
+            1,
+            nil
+        ) else {
+            throw NativeCaptureError.failed("无法创建图像编码器")
+        }
+        CGImageDestinationAddImage(destination, image, nil)
+        guard CGImageDestinationFinalize(destination) else {
+            throw NativeCaptureError.failed("无法编码剪贴板图像")
+        }
+        return data as Data
+    }
+
+    public static func pixelData(from image: CGImage) -> Data? {
+        let width = image.width
+        let height = image.height
+        var data = Data(count: width * height * 4)
+        let created = data.withUnsafeMutableBytes { raw -> Bool in
+            guard let context = CGContext(
+                data: raw.baseAddress,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width * 4,
+                space: CGColorSpace.etchDeviceRGB,
+                bitmapInfo: CGBitmapInfo.etchRGBA.rawValue
+            ) else { return false }
+            context.setBlendMode(.copy)
+            context.draw(
+                image,
+                in: CGRect(x: 0, y: 0, width: width, height: height)
+            )
+            return true
+        }
+        return created ? data : nil
+    }
+
+    public static func safeCrop(_ image: EtchImage, rect: CaptureRect) throws -> EtchImage {
+        guard rect.isValid else {
+            throw NativeCaptureError.failed("截图区域太小")
+        }
+        let left = max(0, Int(rect.x.rounded(.down)))
+        let top = max(0, Int(rect.y.rounded(.down)))
+        let right = min(Int(image.width), Int((rect.x + rect.w).rounded(.up)))
+        let bottom = min(Int(image.height), Int((rect.y + rect.h).rounded(.up)))
+        let crop = CGRect(
+            x: left,
+            y: top,
+            width: max(1, right - left),
+            height: max(1, bottom - top)
+        )
+        guard let cropped = image.cgImage.cropping(to: crop),
+              let data = pixelData(from: cropped),
+              let result = RustStitcher.makeImage(
+                data: data,
+                width: UInt32(cropped.width),
+                height: UInt32(cropped.height)
+              )
+        else {
+            throw NativeCaptureError.failed("无法裁切截图")
+        }
+        return result
+    }
+
+    public static func preflightPermission() -> Bool {
+        CGPreflightScreenCaptureAccess()
+    }
+
+    public static func requestPermission() -> Bool {
+        CGRequestScreenCaptureAccess()
+    }
+
+    public static func openPermissionSettings() {
+        guard let url = URL(
+            string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+        ) else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    public static func startExternalApplicationTracking() {
+        _ = etch_external_app_tracker_start()
+    }
+
+    public static func previousApplicationPID() -> pid_t? {
+        let candidates = [
+            etch_frontmost_external_window_pid(),
+            etch_last_external_app_pid_read(),
+        ]
+        return candidates.first(where: { $0 > 0 })
+    }
+
+    public static func applicationPID(at point: CGPoint) -> pid_t? {
+        let pid = etch_window_owner_pid_at_point(point.x, point.y)
+        return pid > 0 ? pid : nil
+    }
+
+    public static func windowID(at point: CGPoint) -> UInt32? {
+        let windowID = etch_window_id_at_point(point.x, point.y)
+        return windowID > 0 ? windowID : nil
+    }
+
+    static func captureTarget(
+        at point: CGPoint,
+        preferredPID: pid_t?
+    ) -> (pid: pid_t, windowID: UInt32)? {
+        var pid: Int32 = 0
+        var windowID: UInt32 = 0
+        guard etch_capture_target_at_point(
+            point.x,
+            point.y,
+            preferredPID ?? 0,
+            &pid,
+            &windowID
+        ) == 1,
+              pid > 0, windowID > 0
+        else { return nil }
+        return (pid: pid_t(pid), windowID: windowID)
+    }
+
+    public static func activate(application pid: pid_t) {
+        guard let app = NSRunningApplication(processIdentifier: pid) else { return }
+        app.unhide()
+        if #available(macOS 14.0, *) {
+            NSApplication.shared.yieldActivation(to: app)
+            app.activate(from: .current, options: [.activateAllWindows])
+        } else {
+            app.activate(options: [.activateAllWindows])
+        }
+    }
+
+    private static func legacyCapture(rect: CGRect) throws -> EtchImage {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("etch-\(UUID().uuidString).png")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+        process.arguments = [
+            "-x",
+            "-R",
+            "\(Int(rect.minX)),\(Int(rect.minY)),\(Int(rect.width)),\(Int(rect.height))",
+            url.path,
+        ]
+        try process.run()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0,
+              let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
+              let data = pixelData(from: image),
+              let result = RustStitcher.makeImage(
+                data: data,
+                width: UInt32(image.width),
+                height: UInt32(image.height)
+              )
+        else {
+            throw NativeCaptureError.failed("无法完成截图，请检查屏幕录制权限")
+        }
+        return result
+    }
+
+    public static func moveCursor(to point: CGPoint) {
+        CGWarpMouseCursorPosition(point)
+    }
+
+    static func screenUnderMouse() -> NSScreen? {
+        let location = NSEvent.mouseLocation
+        return NSScreen.screens.first(where: { NSMouseInRect(location, $0.frame, false) })
+            ?? NSScreen.main
+            ?? NSScreen.screens.first
+    }
+
+    public static func quartzRect(fromAppKit rect: CGRect) -> CGRect {
+        flippedDesktopRect(rect)
+    }
+
+    static func appKitRect(fromQuartz rect: CGRect) -> CGRect {
+        flippedDesktopRect(rect)
+    }
+
+    private static func flippedDesktopRect(_ rect: CGRect) -> CGRect {
+        // The primary display defines the global origin in both coordinate systems.
+        let referenceMaxY = NSScreen.screens.first?.frame.maxY ?? 0
+        return CGRect(
+            x: rect.minX,
+            y: referenceMaxY - rect.maxY,
+            width: rect.width,
+            height: rect.height
+        )
+    }
+
+    public static func startScrollMonitor(within rect: CGRect) -> Bool {
+        etch_scroll_monitor_set_region(
+            rect.origin.x,
+            rect.origin.y,
+            rect.width,
+            rect.height
+        )
+        return etch_scroll_monitor_start() == 0
+    }
+
+    public static func stopScrollMonitor() {
+        etch_scroll_monitor_stop()
+    }
+
+    public static func scrollEventCount() -> UInt64 {
+        etch_scroll_event_count_read()
+    }
+
+    public static func scrollDistancePoints() -> Double {
+        Double(etch_scroll_distance_millipoints_read()) / 1_000
+    }
+
+    public static func resetScrollMonitor() {
+        etch_scroll_monitor_reset()
+    }
+}
+
+public final class NativeOverlay {
+    public enum Action: Int32 {
+        case cancel = 0
+        case confirm = 1
+        case scroll = 2
+    }
+
+    public typealias ActionHandler = (Action, CaptureRect) -> Void
+
+    private let window: NSWindow
+    private let handler: ActionHandler
+    private var installed = false
+
+    public init(
+        window: NSWindow,
+        image: EtchImage?,
+        scrollIntent: Bool,
+        handler: @escaping ActionHandler
+    ) throws {
+        self.window = window
+        self.handler = handler
+        var error: UnsafeMutablePointer<CChar>?
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        let callback: EtchOverlayActionCallback = {
+            action, x, y, width, height, opaque in
+            guard let opaque else { return }
+            let overlay = Unmanaged<NativeOverlay>
+                .fromOpaque(opaque)
+                .takeUnretainedValue()
+            let resolved = Action(rawValue: action) ?? .cancel
+            DispatchQueue.main.async {
+                overlay.handler(
+                    resolved,
+                    CaptureRect(x: x, y: y, w: width, h: height)
+                )
+            }
+        }
+        let status: Int32
+        if let image {
+            status = image.rgba.withUnsafeBytes { raw in
+                etch_overlay_install(
+                    Unmanaged.passUnretained(window).toOpaque(),
+                    raw.bindMemory(to: UInt8.self).baseAddress,
+                    raw.count,
+                    image.width,
+                    image.height,
+                    window.frame.width,
+                    window.frame.height,
+                    scrollIntent,
+                    callback,
+                    context,
+                    &error
+                )
+            }
+        } else {
+            status = etch_overlay_install(
+                Unmanaged.passUnretained(window).toOpaque(),
+                nil,
+                0,
+                0,
+                0,
+                window.frame.width,
+                window.frame.height,
+                scrollIntent,
+                callback,
+                context,
+                &error
+            )
+        }
+        guard status == 0 else {
+            throw NativeCaptureError.failed(nativeError(error))
+        }
+        installed = true
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    deinit {
+        dismiss()
+    }
+
+    public func dismiss() {
+        guard installed else { return }
+        etch_overlay_dismiss(Unmanaged.passUnretained(window).toOpaque())
+        installed = false
+    }
+
+    public func updateImage(_ image: EtchImage) throws {
+        guard installed else { throw NativeCaptureError.failed("截图会话已结束") }
+        var error: UnsafeMutablePointer<CChar>?
+        let status = image.rgba.withUnsafeBytes { raw in
+            etch_overlay_set_image(
+                Unmanaged.passUnretained(window).toOpaque(),
+                raw.bindMemory(to: UInt8.self).baseAddress,
+                raw.count,
+                image.width,
+                image.height,
+                &error
+            )
+        }
+        guard status == 0 else {
+            throw NativeCaptureError.failed(nativeError(error))
+        }
+    }
+}
+
+private final class ScrollFrameSink: @unchecked Sendable {
+    let receive: (UnsafeMutablePointer<UInt8>, Int, UInt32, UInt32) -> Void
+
+    init(receive: @escaping (UnsafeMutablePointer<UInt8>, Int, UInt32, UInt32) -> Void) {
+        self.receive = receive
+    }
+}
+
+public final class NativeScrollStream {
+    private let handle: OpaquePointer
+    private let sink: ScrollFrameSink
+
+    public init(
+        windowID: UInt32,
+        rect: CGRect,
+        fps: UInt32 = 30,
+        receive: @escaping (UnsafeMutablePointer<UInt8>, Int, UInt32, UInt32) -> Void
+    ) throws {
+        let sink = ScrollFrameSink(receive: receive)
+        var error: UnsafeMutablePointer<CChar>?
+        let context = Unmanaged.passUnretained(sink).toOpaque()
+        guard let handle = etch_scroll_stream_start_window(
+            windowID,
+            rect.origin.x,
+            rect.origin.y,
+            rect.width,
+            rect.height,
+            fps,
+            { pixels, length, width, height, context in
+                guard let pixels, let context else { return }
+                let sink = Unmanaged<ScrollFrameSink>
+                    .fromOpaque(context)
+                    .takeUnretainedValue()
+                sink.receive(pixels, length, width, height)
+            },
+            context,
+            &error
+        ) else {
+            throw NativeCaptureError.failed(nativeError(error))
+        }
+        self.handle = handle
+        self.sink = sink
+    }
+
+    deinit {
+        etch_scroll_stream_stop(handle)
+    }
+}

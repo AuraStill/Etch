@@ -1,0 +1,5 @@
+module CEtchCore {
+    header "include/etch_core.h"
+    link "etch_core"
+    export *
+}

@@ -1,0 +1,1094 @@
+// etch_capture.m — macOS 系统屏幕与窗口采集层（ScreenCaptureKit / WindowServer / Accelerate）
+//
+// 关键并发与内存约束：
+// - 单帧 SCK 截图使用原子三态 `EtchScreenshotBox`（PENDING / COMPLETED / TIMED_OUT），
+//   确保超时后的晚到回调不会造成 `CGImageRef` 泄漏；
+// - 60 FPS `SCStream` 回调通过 `SCStreamFrameInfoStatus == SCFrameStatusComplete` 过滤空闲/无效帧，
+//   并使用 `vImagePermuteChannels_ARGB8888` 将 BGRA 转为 RGBA 后把 `malloc` 缓冲区所有权移交给调用方；
+// - 全局滚轮监测区域（`etch_scroll_region`）由 `os_unfair_lock` 保护，避免主线程与全局事件回调数据竞争。
+
+#import <AppKit/AppKit.h>
+#import <Accelerate/Accelerate.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <CoreVideo/CoreVideo.h>
+#import <Foundation/Foundation.h>
+#import <ScreenCaptureKit/ScreenCaptureKit.h>
+#import <os/lock.h>
+
+#include <stdint.h>
+#include <stdatomic.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+  uint8_t *pixels;
+  size_t length;
+  uint32_t width;
+  uint32_t height;
+  char *error;
+} EtchCaptureResult;
+
+// The callback takes ownership of `pixels`. The native producer intentionally
+// does not release it after the call; Rust must move it into an owned buffer.
+typedef void (*EtchStreamFrameCallback)(uint8_t *pixels, size_t length,
+                                        uint32_t width, uint32_t height,
+                                        void *context);
+
+typedef struct {
+  void *object;
+} EtchScrollStreamHandle;
+
+static id etch_scroll_monitor = nil;
+static _Atomic(uint64_t) etch_scroll_event_count = 0;
+static _Atomic(int64_t) etch_scroll_distance_millipoints = 0;
+static os_unfair_lock etch_scroll_region_lock = OS_UNFAIR_LOCK_INIT;
+static NSRect etch_scroll_region;
+static BOOL etch_scroll_region_is_set = NO;
+static id etch_application_observer = nil;
+static _Atomic(int32_t) etch_last_external_app_pid = 0;
+static SCShareableContent *etch_cached_shareable_content = nil;
+static NSTimeInterval etch_shareable_content_timestamp = 0;
+
+static char *copy_error(NSString *message) {
+  const char *utf8 = message.UTF8String;
+  return utf8 == NULL ? NULL : strdup(utf8);
+}
+
+static CGColorSpaceRef etch_device_rgb_space(void) {
+  static CGColorSpaceRef space = NULL;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    space = CGColorSpaceCreateDeviceRGB();
+  });
+  return space;
+}
+
+static SCShareableContent *etch_shareable_content_sync(BOOL allow_cache,
+                                                       NSError **error) {
+  @synchronized([SCShareableContent class]) {
+    NSTimeInterval now = NSDate.timeIntervalSinceReferenceDate;
+    if (allow_cache && etch_cached_shareable_content != nil &&
+        now - etch_shareable_content_timestamp < 5.0) {
+      return etch_cached_shareable_content;
+    }
+
+    dispatch_semaphore_t ready = dispatch_semaphore_create(0);
+    __block SCShareableContent *content = nil;
+    __block NSError *content_error = nil;
+    [SCShareableContent
+        getShareableContentExcludingDesktopWindows:NO
+                             onScreenWindowsOnly:NO
+                              completionHandler:^(SCShareableContent *value,
+                                                  NSError *value_error) {
+                                content = value;
+                                content_error = value_error;
+                                dispatch_semaphore_signal(ready);
+                              }];
+    if (dispatch_semaphore_wait(
+            ready, dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC)) != 0) {
+      if (error != NULL) {
+        *error = [NSError
+            errorWithDomain:@"com.etch.capture"
+                       code:-1
+                   userInfo:@{
+                     NSLocalizedDescriptionKey :
+                         @"Timed out while preparing ScreenCaptureKit"
+                   }];
+      }
+      return nil;
+    }
+    if (content == nil) {
+      if (error != NULL) {
+        *error = content_error;
+      }
+      return nil;
+    }
+    etch_cached_shareable_content = content;
+    etch_shareable_content_timestamp = NSDate.timeIntervalSinceReferenceDate;
+    return content;
+  }
+}
+
+/// Transfers ownership of a ScreenCaptureKit single-frame CGImage safely across
+/// a bounded semaphore wait so a late completion callback cannot leak CGImage.
+@interface EtchScreenshotBox : NSObject {
+@public
+  _Atomic(int32_t) state;
+  CGImageRef image;
+  NSError *error;
+}
+@end
+
+enum {
+  ETCH_SCREENSHOT_PENDING = 0,
+  ETCH_SCREENSHOT_COMPLETED = 1,
+  ETCH_SCREENSHOT_TIMED_OUT = 2,
+};
+
+@implementation EtchScreenshotBox
+
+- (void)dealloc {
+  if (image != NULL) {
+    CGImageRelease(image);
+    image = NULL;
+  }
+}
+
+@end
+
+static CGImageRef etch_capture_sck_image_sync(
+    SCContentFilter *filter, SCStreamConfiguration *configuration,
+    NSError **error_out) API_AVAILABLE(macos(15.2)) {
+  dispatch_semaphore_t captured = dispatch_semaphore_create(0);
+  EtchScreenshotBox *box = [[EtchScreenshotBox alloc] init];
+  atomic_init(&box->state, ETCH_SCREENSHOT_PENDING);
+  [SCScreenshotManager
+      captureImageWithFilter:filter
+               configuration:configuration
+           completionHandler:^(CGImageRef value, NSError *error) {
+             int32_t expected = ETCH_SCREENSHOT_PENDING;
+             if (atomic_compare_exchange_strong(&box->state, &expected,
+                                                ETCH_SCREENSHOT_COMPLETED)) {
+               if (value != NULL) {
+                 box->image = CGImageRetain(value);
+               }
+               box->error = error;
+               dispatch_semaphore_signal(captured);
+             }
+           }];
+  if (dispatch_semaphore_wait(
+          captured, dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC)) != 0) {
+    int32_t expected = ETCH_SCREENSHOT_PENDING;
+    if (atomic_compare_exchange_strong(&box->state, &expected,
+                                       ETCH_SCREENSHOT_TIMED_OUT)) {
+      if (error_out != NULL) {
+        *error_out = [NSError
+            errorWithDomain:@"com.etch.capture"
+                       code:-1
+                   userInfo:@{
+                     NSLocalizedDescriptionKey :
+                         @"Timed out while capturing ScreenCaptureKit image"
+                   }];
+      }
+      return NULL;
+    }
+    // Completion raced with timeout and won; wait briefly for its signal.
+    dispatch_semaphore_wait(
+        captured, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC));
+  }
+  if (error_out != NULL) {
+    *error_out = box->error;
+  }
+  CGImageRef result = box->image;
+  box->image = NULL;
+  return result;
+}
+
+@interface EtchRegionFrameOutput : NSObject <SCStreamOutput, SCStreamDelegate>
+@property(nonatomic, strong) SCStream *stream;
+@property(nonatomic) dispatch_queue_t sample_queue;
+@property(nonatomic) EtchStreamFrameCallback callback;
+@property(nonatomic) void *callback_context;
+@property(atomic) BOOL accepts_frames;
+@end
+
+@implementation EtchRegionFrameOutput
+
+- (void)stream:(SCStream *)stream
+    didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
+                   ofType:(SCStreamOutputType)type {
+  if (!self.accepts_frames || type != SCStreamOutputTypeScreen ||
+      sampleBuffer == NULL) {
+    return;
+  }
+  CFArrayRef attachments =
+      CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
+  if (attachments != NULL && CFArrayGetCount(attachments) > 0) {
+    NSDictionary *info =
+        (__bridge NSDictionary *)CFArrayGetValueAtIndex(attachments, 0);
+    NSNumber *status = info[SCStreamFrameInfoStatus];
+    if (status != nil && status.integerValue != SCFrameStatusComplete) {
+      return;
+    }
+  }
+  CVPixelBufferRef pixel_buffer = CMSampleBufferGetImageBuffer(sampleBuffer);
+  if (pixel_buffer == NULL ||
+      CVPixelBufferGetPixelFormatType(pixel_buffer) !=
+          kCVPixelFormatType_32BGRA ||
+      CVPixelBufferLockBaseAddress(pixel_buffer, kCVPixelBufferLock_ReadOnly) !=
+          kCVReturnSuccess) {
+    return;
+  }
+
+  const size_t width = CVPixelBufferGetWidth(pixel_buffer);
+  const size_t height = CVPixelBufferGetHeight(pixel_buffer);
+  const size_t source_stride = CVPixelBufferGetBytesPerRow(pixel_buffer);
+  const uint8_t *source = CVPixelBufferGetBaseAddress(pixel_buffer);
+  if (source != NULL && width > 0 && height > 0 &&
+      width <= UINT32_MAX && height <= UINT32_MAX &&
+      width <= SIZE_MAX / 4 && height <= SIZE_MAX / (width * 4)) {
+    const size_t target_stride = width * 4;
+    uint8_t *rgba = malloc(target_stride * height);
+    if (rgba != NULL) {
+      vImage_Buffer src = {
+          .data = (void *)source,
+          .height = height,
+          .width = width,
+          .rowBytes = source_stride,
+      };
+      vImage_Buffer dst = {
+          .data = rgba,
+          .height = height,
+          .width = width,
+          .rowBytes = target_stride,
+      };
+      const uint8_t permutation[4] = {2, 1, 0, 3};
+      vImagePermuteChannels_ARGB8888(
+          &src, &dst, permutation, kvImageNoFlags);
+      self.callback(rgba, target_stride * height, (uint32_t)width,
+                    (uint32_t)height, self.callback_context);
+    }
+  }
+  CVPixelBufferUnlockBaseAddress(pixel_buffer, kCVPixelBufferLock_ReadOnly);
+}
+
+- (void)stream:(__unused SCStream *)stream didStopWithError:(NSError *)error {
+  self.accepts_frames = NO;
+  if (error != nil) {
+    NSLog(@"Etch SCStream stopped with error: %@", error.localizedDescription);
+  }
+}
+
+@end
+
+static int32_t etch_capture_image_result(CGImageRef image,
+                                         EtchCaptureResult *result);
+
+int32_t etch_capture_rect_rgba(double x, double y, double width, double height,
+                               EtchCaptureResult *result) {
+  if (result == NULL) {
+    return -1;
+  }
+  memset(result, 0, sizeof(*result));
+  if (@available(macOS 15.2, *)) {
+    @autoreleasepool {
+      NSError *content_error = nil;
+      SCShareableContent *content =
+          etch_shareable_content_sync(YES, &content_error);
+      if (content == nil) {
+        result->error = copy_error(
+            content_error.localizedDescription
+                ?: @"Timed out while preparing ScreenCaptureKit");
+        return -1;
+      }
+
+      CGRect rect = CGRectMake(x, y, width, height);
+      CGPoint center = CGPointMake(CGRectGetMidX(rect), CGRectGetMidY(rect));
+      SCDisplay *display = nil;
+      for (SCDisplay *candidate in content.displays) {
+        if (CGRectContainsPoint(candidate.frame, center)) {
+          display = candidate;
+          break;
+        }
+      }
+      if (display == nil && content.displays.count > 0) {
+        display = content.displays.firstObject;
+      }
+      if (display == nil) {
+        result->error = copy_error(@"No display is available for capture");
+        return -1;
+      }
+
+      NSMutableArray<SCRunningApplication *> *excluded =
+          [NSMutableArray array];
+      pid_t own_pid = NSProcessInfo.processInfo.processIdentifier;
+      for (SCRunningApplication *application in content.applications) {
+        if (application.processID == own_pid) {
+          [excluded addObject:application];
+          break;
+        }
+      }
+      SCContentFilter *filter =
+          [[SCContentFilter alloc] initWithDisplay:display
+                              excludingApplications:excluded
+                                   exceptingWindows:@[]];
+      SCStreamConfiguration *configuration =
+          [[SCStreamConfiguration alloc] init];
+      configuration.sourceRect =
+          CGRectMake(x - display.frame.origin.x, y - display.frame.origin.y,
+                     width, height);
+      CGFloat scale = filter.pointPixelScale;
+      if (!isfinite(scale) || scale <= 0) {
+        scale = display.width / MAX(display.frame.size.width, 1);
+      }
+      configuration.width = (size_t)llround(width * scale);
+      configuration.height = (size_t)llround(height * scale);
+      configuration.showsCursor = NO;
+      configuration.pixelFormat = kCVPixelFormatType_32BGRA;
+      configuration.scalesToFit = NO;
+      configuration.preservesAspectRatio = YES;
+
+      NSError *capture_error = nil;
+      CGImageRef image =
+          etch_capture_sck_image_sync(filter, configuration, &capture_error);
+      if (image == NULL) {
+        result->error = copy_error(capture_error.localizedDescription
+                                       ?: @"ScreenCaptureKit returned no image");
+        return -1;
+      }
+      return etch_capture_image_result(image, result);
+    }
+  }
+
+  result->error = copy_error(@"ScreenCaptureKit single-frame capture requires macOS 15.2");
+  return -2;
+}
+
+static int32_t etch_capture_image_result(CGImageRef image,
+                                         EtchCaptureResult *result) {
+  if (result == NULL) {
+    if (image != NULL) CGImageRelease(image);
+    return -1;
+  }
+  memset(result, 0, sizeof(*result));
+  if (image == NULL) {
+    result->error = copy_error(@"Window-list screenshot returned no image");
+    return -1;
+  }
+  size_t pixel_width = CGImageGetWidth(image);
+  size_t pixel_height = CGImageGetHeight(image);
+  size_t bytes_per_row = pixel_width * 4;
+  if (pixel_width == 0 || pixel_height == 0 || pixel_width > UINT32_MAX ||
+      pixel_height > UINT32_MAX ||
+      pixel_width > SIZE_MAX / pixel_height / 4) {
+    CGImageRelease(image);
+    result->error = copy_error(@"Invalid live screenshot dimensions");
+    return -1;
+  }
+  uint8_t *pixels = malloc(pixel_height * bytes_per_row);
+  CGBitmapInfo bitmap_info =
+      kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big;
+  CGContextRef context =
+      CGBitmapContextCreate(pixels, pixel_width, pixel_height, 8, bytes_per_row,
+                            etch_device_rgb_space(), bitmap_info);
+  if (pixels == NULL || context == NULL) {
+    free(pixels);
+    if (context != NULL) {
+      CGContextRelease(context);
+    }
+    CGImageRelease(image);
+    result->error = copy_error(@"Unable to allocate live screenshot buffer");
+    return -1;
+  }
+  CGContextSetBlendMode(context, kCGBlendModeCopy);
+  CGContextDrawImage(context, CGRectMake(0, 0, pixel_width, pixel_height),
+                     image);
+  CGContextRelease(context);
+  CGImageRelease(image);
+  result->pixels = pixels;
+  result->length = pixel_height * bytes_per_row;
+  result->width = (uint32_t)pixel_width;
+  result->height = (uint32_t)pixel_height;
+  return 0;
+}
+
+int32_t etch_capture_rect_below_window_rgba(double x, double y, double width,
+                                            double height,
+                                            uint32_t below_window,
+                                            EtchCaptureResult *result) {
+  CGImageRef image = CGWindowListCreateImage(
+      CGRectMake(x, y, width, height),
+      below_window == 0 ? kCGWindowListOptionOnScreenOnly
+                        : kCGWindowListOptionOnScreenBelowWindow,
+      below_window == 0 ? kCGNullWindowID : (CGWindowID)below_window,
+      kCGWindowImageBoundsIgnoreFraming | kCGWindowImageBestResolution);
+  return etch_capture_image_result(image, result);
+}
+
+int32_t etch_capture_rect_window_rgba(uint32_t window_id, double x, double y,
+                                      double width, double height,
+                                      EtchCaptureResult *result) {
+  if (result == NULL) {
+    return -1;
+  }
+  memset(result, 0, sizeof(*result));
+  if (window_id == 0) {
+    return etch_capture_image_result(NULL, result);
+  }
+  if (@available(macOS 15.2, *)) {
+    @autoreleasepool {
+      NSError *content_error = nil;
+      // Bypass cache so newly opened or moved windows are always found accurately.
+      SCShareableContent *content =
+          etch_shareable_content_sync(NO, &content_error);
+      SCWindow *target_window = nil;
+      if (content != nil) {
+        for (SCWindow *candidate in content.windows) {
+          if (candidate.windowID == (CGWindowID)window_id) {
+            target_window = candidate;
+            break;
+          }
+        }
+      }
+      SCDisplay *display = nil;
+      CGPoint center = CGPointMake(x + width / 2, y + height / 2);
+      for (SCDisplay *candidate in content.displays) {
+        if (CGRectContainsPoint(candidate.frame, center)) {
+          display = candidate;
+          break;
+        }
+      }
+      if (target_window != nil && display != nil) {
+        SCContentFilter *filter = [[SCContentFilter alloc]
+            initWithDisplay:display includingWindows:@[target_window]];
+        SCStreamConfiguration *configuration =
+            [[SCStreamConfiguration alloc] init];
+        configuration.sourceRect = CGRectMake(
+            x - display.frame.origin.x, y - display.frame.origin.y, width, height);
+        CGFloat scale = filter.pointPixelScale;
+        if (!isfinite(scale) || scale <= 0) {
+          scale = 1;
+        }
+        configuration.width = (size_t)llround(width * scale);
+        configuration.height = (size_t)llround(height * scale);
+        configuration.showsCursor = NO;
+        configuration.pixelFormat = kCVPixelFormatType_32BGRA;
+        configuration.scalesToFit = NO;
+        configuration.preservesAspectRatio = YES;
+
+        CGImageRef image =
+            etch_capture_sck_image_sync(filter, configuration, NULL);
+        if (image != NULL) {
+          return etch_capture_image_result(image, result);
+        }
+      }
+    }
+  }
+  NSArray<NSNumber *> *windows = @[ @(window_id) ];
+  CGImageRef image = CGWindowListCreateImageFromArray(
+      CGRectMake(x, y, width, height), (__bridge CFArrayRef)windows,
+      kCGWindowImageBoundsIgnoreFraming | kCGWindowImageBestResolution);
+  return etch_capture_image_result(image, result);
+}
+
+int32_t etch_capture_rect_live_rgba(double x, double y, double width,
+                                    double height,
+                                    EtchCaptureResult *result) {
+  CGImageRef image = CGWindowListCreateImage(
+      CGRectMake(x, y, width, height), kCGWindowListOptionOnScreenOnly,
+      kCGNullWindowID,
+      kCGWindowImageBoundsIgnoreFraming | kCGWindowImageBestResolution);
+  return etch_capture_image_result(image, result);
+}
+
+uint32_t etch_top_own_window_id(void) {
+  CFArrayRef windows = CGWindowListCopyWindowInfo(
+      kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+      kCGNullWindowID);
+  if (windows == NULL) {
+    return 0;
+  }
+  pid_t own_pid = NSProcessInfo.processInfo.processIdentifier;
+  int32_t highest_layer = INT32_MIN;
+  uint32_t top_window = 0;
+  for (NSDictionary *window in (__bridge_transfer NSArray *)windows) {
+    NSNumber *pid = window[(__bridge NSString *)kCGWindowOwnerPID];
+    NSNumber *number = window[(__bridge NSString *)kCGWindowNumber];
+    NSNumber *layer = window[(__bridge NSString *)kCGWindowLayer];
+    NSNumber *alpha = window[(__bridge NSString *)kCGWindowAlpha];
+    if (pid.intValue == own_pid && number.unsignedIntValue != 0 &&
+        alpha.doubleValue > 0 && layer.intValue >= highest_layer) {
+      highest_layer = layer.intValue;
+      top_window = number.unsignedIntValue;
+    }
+  }
+  return top_window;
+}
+
+int32_t etch_capture_region_signature(double x, double y, double width,
+                                      double height, uint64_t *signature,
+                                      char **error) {
+  if (signature == NULL || width < 2 || height < 2) {
+    if (error != NULL) {
+      *error = copy_error(@"Invalid probe arguments");
+    }
+    return -1;
+  }
+  *signature = 0;
+  CGImageRef image = CGWindowListCreateImage(
+      CGRectMake(x, y, width, height), kCGWindowListOptionOnScreenOnly,
+      kCGNullWindowID,
+      kCGWindowImageBoundsIgnoreFraming | kCGWindowImageBestResolution);
+  if (image == NULL) {
+    if (error != NULL) {
+      *error = copy_error(@"Unable to read screen probe");
+    }
+    return -2;
+  }
+  const size_t sample_width = 32;
+  const size_t sample_height = 32;
+  uint8_t pixels[32 * 32 * 4];
+  CGContextRef context = CGBitmapContextCreate(
+      pixels, sample_width, sample_height, 8, sample_width * 4,
+      etch_device_rgb_space(),
+      kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+  if (context == NULL) {
+    CGImageRelease(image);
+    if (error != NULL) {
+      *error = copy_error(@"Unable to create probe context");
+    }
+    return -3;
+  }
+  CGContextSetInterpolationQuality(context, kCGInterpolationLow);
+  CGContextDrawImage(context, CGRectMake(0, 0, sample_width, sample_height),
+                     image);
+  CGImageRelease(image);
+  CGContextRelease(context);
+
+  uint64_t hash = UINT64_C(1469598103934665603);
+  for (size_t index = 0; index < sizeof(pixels); index++) {
+    hash ^= pixels[index];
+    hash *= UINT64_C(1099511628211);
+  }
+  *signature = hash;
+  return 0;
+}
+
+void etch_capture_result_free(EtchCaptureResult *result) {
+  if (result == NULL) {
+    return;
+  }
+  free(result->pixels);
+  free(result->error);
+  result->pixels = NULL;
+  result->error = NULL;
+  result->length = 0;
+  result->width = 0;
+  result->height = 0;
+}
+
+void etch_capture_error_free(char *error) { free(error); }
+
+int32_t etch_external_app_tracker_start(void) {
+  __block BOOL started = NO;
+  void (^start)(void) = ^{
+    NSWorkspace *workspace = NSWorkspace.sharedWorkspace;
+    NSRunningApplication *current = workspace.frontmostApplication;
+    if (current != nil &&
+        current.processIdentifier != NSProcessInfo.processInfo.processIdentifier) {
+      atomic_store_explicit(&etch_last_external_app_pid,
+                            current.processIdentifier, memory_order_relaxed);
+    }
+    if (etch_application_observer == nil) {
+      etch_application_observer = [workspace.notificationCenter
+          addObserverForName:NSWorkspaceDidActivateApplicationNotification
+                      object:nil
+                       queue:NSOperationQueue.mainQueue
+                  usingBlock:^(NSNotification *notification) {
+                    NSRunningApplication *application =
+                        notification.userInfo[NSWorkspaceApplicationKey];
+                    pid_t pid = application.processIdentifier;
+                    if (pid > 0 &&
+                        pid != NSProcessInfo.processInfo.processIdentifier) {
+                      atomic_store_explicit(&etch_last_external_app_pid, pid,
+                                            memory_order_relaxed);
+                    }
+                  }];
+    }
+    started = etch_application_observer != nil;
+  };
+  if ([NSThread isMainThread]) {
+    start();
+  } else {
+    dispatch_sync(dispatch_get_main_queue(), start);
+  }
+  return started ? 0 : -1;
+}
+
+int32_t etch_last_external_app_pid_read(void) {
+  return atomic_load_explicit(&etch_last_external_app_pid,
+                              memory_order_relaxed);
+}
+
+int32_t etch_frontmost_external_window_pid(void) {
+  CFArrayRef window_list = CGWindowListCopyWindowInfo(
+      kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+      kCGNullWindowID);
+  if (window_list == NULL) {
+    return 0;
+  }
+  pid_t own_pid = NSProcessInfo.processInfo.processIdentifier;
+  int32_t result = 0;
+  for (NSDictionary *window in (__bridge_transfer NSArray *)window_list) {
+    NSNumber *pid_number = window[(__bridge NSString *)kCGWindowOwnerPID];
+    NSNumber *layer_number = window[(__bridge NSString *)kCGWindowLayer];
+    NSNumber *alpha_number = window[(__bridge NSString *)kCGWindowAlpha];
+    NSDictionary *bounds = window[(__bridge NSString *)kCGWindowBounds];
+    if (pid_number == nil || layer_number.integerValue != 0 ||
+        alpha_number.doubleValue <= 0) {
+      continue;
+    }
+    pid_t pid = pid_number.intValue;
+    CGFloat window_width = [bounds[@"Width"] doubleValue];
+    CGFloat window_height = [bounds[@"Height"] doubleValue];
+    if (pid != own_pid && pid > 0 && window_width >= 100 &&
+        window_height >= 100) {
+      result = pid;
+      break;
+    }
+  }
+  return result;
+}
+
+static BOOL etch_is_system_overlay(NSString *bundle_id) {
+  if (bundle_id == nil) {
+    return NO;
+  }
+  static NSSet<NSString *> *system_overlays = nil;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    system_overlays = [NSSet setWithObjects:
+        @"com.apple.dock", @"com.apple.WindowManager",
+        @"com.apple.controlcenter", @"com.apple.systemuiserver",
+        @"com.apple.notificationcenterui", @"com.apple.CoreServicesUIAgent",
+        nil];
+  });
+  return [system_overlays containsObject:bundle_id];
+}
+
+int32_t etch_window_owner_pid_at_point(double x, double y) {
+  CFArrayRef window_list = CGWindowListCopyWindowInfo(
+      kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+      kCGNullWindowID);
+  if (window_list == NULL) {
+    return 0;
+  }
+  CGPoint point = CGPointMake(x, y);
+  pid_t own_pid = NSProcessInfo.processInfo.processIdentifier;
+  for (NSDictionary *window in (__bridge_transfer NSArray *)window_list) {
+    NSNumber *pid_number = window[(__bridge NSString *)kCGWindowOwnerPID];
+    NSNumber *alpha_number = window[(__bridge NSString *)kCGWindowAlpha];
+    NSDictionary *bounds = window[(__bridge NSString *)kCGWindowBounds];
+    if (pid_number == nil || alpha_number.doubleValue <= 0.01 || bounds == nil) {
+      continue;
+    }
+    pid_t pid = pid_number.intValue;
+    NSRunningApplication *application =
+        [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+    NSString *bundle_id = application.bundleIdentifier;
+    if (etch_is_system_overlay(bundle_id)) {
+      continue;
+    }
+    CGRect frame = CGRectMake(
+        [bounds[@"X"] doubleValue], [bounds[@"Y"] doubleValue],
+        [bounds[@"Width"] doubleValue], [bounds[@"Height"] doubleValue]);
+    if (pid > 0 && pid != own_pid && CGRectContainsPoint(frame, point)) {
+      return pid;
+    }
+  }
+  return 0;
+}
+
+uint32_t etch_window_id_at_point(double x, double y) {
+  CFArrayRef window_list = CGWindowListCopyWindowInfo(
+      kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+      kCGNullWindowID);
+  if (window_list == NULL) {
+    return 0;
+  }
+  CGPoint point = CGPointMake(x, y);
+  pid_t own_pid = NSProcessInfo.processInfo.processIdentifier;
+  for (NSDictionary *window in (__bridge_transfer NSArray *)window_list) {
+    NSNumber *pid_number = window[(__bridge NSString *)kCGWindowOwnerPID];
+    NSNumber *window_number = window[(__bridge NSString *)kCGWindowNumber];
+    NSNumber *alpha_number = window[(__bridge NSString *)kCGWindowAlpha];
+    NSDictionary *bounds = window[(__bridge NSString *)kCGWindowBounds];
+    if (pid_number == nil || window_number.unsignedIntValue == 0 ||
+        alpha_number.doubleValue <= 0.01 || bounds == nil) {
+      continue;
+    }
+    pid_t pid = pid_number.intValue;
+    if (pid == own_pid) {
+      continue;
+    }
+    NSRunningApplication *application =
+        [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+    if (etch_is_system_overlay(application.bundleIdentifier)) {
+      continue;
+    }
+    CGRect frame = CGRectMake(
+        [bounds[@"X"] doubleValue], [bounds[@"Y"] doubleValue],
+        [bounds[@"Width"] doubleValue], [bounds[@"Height"] doubleValue]);
+    if (CGRectContainsPoint(frame, point)) {
+      return window_number.unsignedIntValue;
+    }
+  }
+  return 0;
+}
+
+int32_t etch_capture_target_at_point(double x, double y, int32_t preferred_pid,
+                                     int32_t *owner_pid, uint32_t *window_id) {
+  if (owner_pid == NULL || window_id == NULL) {
+    return -1;
+  }
+  *owner_pid = 0;
+  *window_id = 0;
+  CFArrayRef window_list = CGWindowListCopyWindowInfo(
+      kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+      kCGNullWindowID);
+  if (window_list == NULL) {
+    return 0;
+  }
+  CGPoint point = CGPointMake(x, y);
+  pid_t own_pid = NSProcessInfo.processInfo.processIdentifier;
+  NSArray<NSDictionary *> *windows =
+      (__bridge_transfer NSArray *)window_list;
+  for (int pass = 0; pass < 2; pass++) {
+    for (NSDictionary *window in windows) {
+      NSNumber *pid_number = window[(__bridge NSString *)kCGWindowOwnerPID];
+      NSNumber *window_number = window[(__bridge NSString *)kCGWindowNumber];
+      NSNumber *layer_number = window[(__bridge NSString *)kCGWindowLayer];
+      NSNumber *alpha_number = window[(__bridge NSString *)kCGWindowAlpha];
+      NSDictionary *bounds = window[(__bridge NSString *)kCGWindowBounds];
+      if (pid_number == nil || window_number.unsignedIntValue == 0 ||
+          layer_number == nil || alpha_number.doubleValue <= 0.01 ||
+          bounds == nil) {
+        continue;
+      }
+      pid_t pid = pid_number.intValue;
+      NSInteger layer = layer_number.integerValue;
+      CGFloat width = [bounds[@"Width"] doubleValue];
+      CGFloat height = [bounds[@"Height"] doubleValue];
+      if (pid <= 0 || pid == own_pid || layer < 0 || layer > 3 ||
+          width < 120 || height < 120 ||
+          (pass == 0 && pid != preferred_pid)) {
+        continue;
+      }
+      NSRunningApplication *application =
+          [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+      if (etch_is_system_overlay(application.bundleIdentifier)) {
+        continue;
+      }
+      CGRect frame = CGRectMake(
+          [bounds[@"X"] doubleValue], [bounds[@"Y"] doubleValue], width, height);
+      if (CGRectContainsPoint(frame, point)) {
+        *owner_pid = pid;
+        *window_id = window_number.unsignedIntValue;
+        return 1;
+      }
+    }
+  }
+  return 0;
+}
+
+static EtchScrollStreamHandle *etch_scroll_stream_start_modern(
+    uint32_t target_window_id, double x, double y, double width, double height,
+    uint32_t frames_per_second, EtchStreamFrameCallback callback, void *context,
+    char **error)
+    API_AVAILABLE(macos(13.0)) {
+  if (callback == NULL || width < 2 || height < 2 || error == NULL) {
+    if (error != NULL) {
+      *error = copy_error(@"Invalid scroll stream arguments");
+    }
+    return NULL;
+  }
+  *error = NULL;
+
+  NSError *content_error = nil;
+  SCShareableContent *content =
+      etch_shareable_content_sync(target_window_id == 0, &content_error);
+  if (content == nil) {
+    *error = copy_error(content_error.localizedDescription
+                            ?: @"Unable to prepare ScreenCaptureKit stream");
+    return NULL;
+  }
+
+  CGPoint center = CGPointMake(x + width / 2, y + height / 2);
+  SCWindow *target_window = nil;
+  if (target_window_id != 0) {
+    for (SCWindow *candidate in content.windows) {
+      if (candidate.windowID == (CGWindowID)target_window_id) {
+        target_window = candidate;
+        break;
+      }
+    }
+  }
+  SCDisplay *display = nil;
+  for (SCDisplay *candidate in content.displays) {
+    if (CGRectContainsPoint(candidate.frame, center)) {
+      display = candidate;
+      break;
+    }
+  }
+  if (display == nil && content.displays.count > 0) {
+    display = content.displays.firstObject;
+  }
+  if (display == nil) {
+    *error = copy_error(@"No display is available for scroll capture");
+    return NULL;
+  }
+
+  SCContentFilter *filter = nil;
+  CGRect capture_frame = display.frame;
+  if (target_window != nil) {
+    filter = [[SCContentFilter alloc]
+        initWithDisplay:display includingWindows:@[target_window]];
+  } else {
+    NSMutableArray<SCRunningApplication *> *excluded = [NSMutableArray array];
+    pid_t own_pid = NSProcessInfo.processInfo.processIdentifier;
+    for (SCRunningApplication *application in content.applications) {
+      if (application.processID == own_pid) {
+        [excluded addObject:application];
+        break;
+      }
+    }
+    filter = [[SCContentFilter alloc] initWithDisplay:display
+                                excludingApplications:excluded
+                                     exceptingWindows:@[]];
+  }
+
+  SCStreamConfiguration *configuration = [[SCStreamConfiguration alloc] init];
+  configuration.sourceRect =
+      CGRectMake(x - capture_frame.origin.x, y - capture_frame.origin.y,
+                 width, height);
+  CGFloat scale = 0;
+  if (@available(macOS 14.0, *)) {
+    scale = filter.pointPixelScale;
+  }
+  if (!isfinite(scale) || scale <= 0) {
+    for (NSScreen *screen in NSScreen.screens) {
+      NSNumber *number =
+          screen.deviceDescription[@"NSScreenNumber"];
+      if (number.unsignedIntValue == display.displayID) {
+        scale = screen.backingScaleFactor;
+        break;
+      }
+    }
+  }
+  if (!isfinite(scale) || scale <= 0) {
+    scale = 1;
+  }
+  configuration.width = (size_t)llround(width * scale);
+  configuration.height = (size_t)llround(height * scale);
+  configuration.minimumFrameInterval = CMTimeMake(
+      1, (int32_t)(frames_per_second == 0 ? 30 : MIN(frames_per_second, 60)));
+  configuration.queueDepth = 8;
+  configuration.pixelFormat = kCVPixelFormatType_32BGRA;
+  configuration.showsCursor = NO;
+  if (@available(macOS 15.0, *)) {
+    configuration.showMouseClicks = NO;
+  }
+  configuration.scalesToFit = NO;
+  if (@available(macOS 14.0, *)) {
+    configuration.preservesAspectRatio = YES;
+    configuration.streamName = @"Etch scroll capture";
+  }
+
+  EtchRegionFrameOutput *output = [[EtchRegionFrameOutput alloc] init];
+  output.sample_queue = dispatch_queue_create(
+      "com.etch.screenshot.scroll-stream", DISPATCH_QUEUE_SERIAL);
+  output.callback = callback;
+  output.callback_context = context;
+  output.stream = [[SCStream alloc] initWithFilter:filter
+                                     configuration:configuration
+                                          delegate:output];
+  NSError *output_error = nil;
+  if (![output.stream addStreamOutput:output
+                                type:SCStreamOutputTypeScreen
+                  sampleHandlerQueue:output.sample_queue
+                               error:&output_error]) {
+    *error = copy_error(output_error.localizedDescription
+                            ?: @"Unable to add ScreenCaptureKit output");
+    output.stream = nil;
+    return NULL;
+  }
+
+  __block NSError *start_error = nil;
+  dispatch_semaphore_t started = dispatch_semaphore_create(0);
+  [output.stream startCaptureWithCompletionHandler:^(NSError *capture_error) {
+    start_error = capture_error;
+    dispatch_semaphore_signal(started);
+  }];
+  if (dispatch_semaphore_wait(
+          started, dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC)) != 0 ||
+      start_error != nil) {
+    *error = copy_error(start_error.localizedDescription
+                            ?: @"Timed out while starting ScreenCaptureKit");
+    output.accepts_frames = NO;
+    [output.stream stopCaptureWithCompletionHandler:nil];
+    [output.stream removeStreamOutput:output
+                                 type:SCStreamOutputTypeScreen
+                                error:nil];
+    output.stream = nil;
+    return NULL;
+  }
+
+  output.accepts_frames = YES;
+  EtchScrollStreamHandle *handle = calloc(1, sizeof(*handle));
+  if (handle == NULL) {
+    output.accepts_frames = NO;
+    [output.stream stopCaptureWithCompletionHandler:nil];
+    *error = copy_error(@"Unable to allocate scroll stream handle");
+    return NULL;
+  }
+  handle->object = (__bridge_retained void *)output;
+  return handle;
+}
+
+EtchScrollStreamHandle *etch_scroll_stream_start(
+    double x, double y, double width, double height, uint32_t frames_per_second,
+    EtchStreamFrameCallback callback, void *context, char **error) {
+  if (@available(macOS 13.0, *)) {
+    return etch_scroll_stream_start_modern(
+        0, x, y, width, height, frames_per_second, callback, context, error);
+  }
+  if (error != NULL) {
+    *error = copy_error(@"ScreenCaptureKit streaming requires macOS 13");
+  }
+  return NULL;
+}
+
+EtchScrollStreamHandle *etch_scroll_stream_start_window(
+    uint32_t window_id, double x, double y, double width, double height,
+    uint32_t frames_per_second, EtchStreamFrameCallback callback, void *context,
+    char **error) {
+  if (@available(macOS 13.0, *)) {
+    return etch_scroll_stream_start_modern(
+        window_id, x, y, width, height, frames_per_second, callback, context,
+        error);
+  }
+  if (error != NULL) {
+    *error = copy_error(@"ScreenCaptureKit streaming requires macOS 13");
+  }
+  return NULL;
+}
+
+void etch_scroll_stream_stop(EtchScrollStreamHandle *handle) {
+  if (handle == NULL || handle->object == NULL) {
+    return;
+  }
+  EtchRegionFrameOutput *output =
+      (__bridge_transfer EtchRegionFrameOutput *)handle->object;
+  handle->object = NULL;
+  output.accepts_frames = NO;
+  // The output callback context points at an unretained Swift sink. Drain the
+  // serial sample queue before releasing the output so an already enqueued
+  // callback cannot retain a dangling context pointer.
+  dispatch_sync(output.sample_queue, ^{
+  });
+  dispatch_semaphore_t stopped = dispatch_semaphore_create(0);
+  [output.stream
+      stopCaptureWithCompletionHandler:^(__unused NSError *capture_error) {
+        dispatch_semaphore_signal(stopped);
+      }];
+  dispatch_semaphore_wait(stopped,
+                          dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+  [output.stream removeStreamOutput:output
+                               type:SCStreamOutputTypeScreen
+                              error:nil];
+  output.stream = nil;
+  free(handle);
+}
+
+static CGPoint etch_scroll_event_location(NSEvent *event) {
+  CGEventRef scrollEvent = event.CGEvent;
+  if (scrollEvent != NULL) {
+    return CGEventGetLocation(scrollEvent);
+  }
+  NSPoint location = NSEvent.mouseLocation;
+  NSScreen *primary = NSScreen.screens.firstObject;
+  return CGPointMake(location.x, NSMaxY(primary.frame) - location.y);
+}
+
+int32_t etch_scroll_monitor_start(void) {
+  __block BOOL started = NO;
+  void (^start)(void) = ^{
+    if (etch_scroll_monitor == nil) {
+      etch_scroll_monitor =
+          [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskScrollWheel
+                                                handler:^(NSEvent *event) {
+                                                  double deltaY =
+                                                      event.scrollingDeltaY;
+                                                  double deltaX =
+                                                      event.scrollingDeltaX;
+                                                  if (fabs(deltaY) < 0.5 ||
+                                                      fabs(deltaY) <
+                                                          fabs(deltaX)) {
+                                                    return;
+                                                  }
+                                                  os_unfair_lock_lock(&etch_scroll_region_lock);
+                                                  BOOL has_region = etch_scroll_region_is_set;
+                                                  NSRect region = etch_scroll_region;
+                                                  os_unfair_lock_unlock(&etch_scroll_region_lock);
+                                                  if (has_region) {
+                                                    CGPoint quartzLocation =
+                                                        etch_scroll_event_location(event);
+                                                    if (!NSPointInRect(
+                                                            quartzLocation,
+                                                            NSInsetRect(
+                                                                region,
+                                                                -32, -32))) {
+                                                      return;
+                                                    }
+                                                  }
+                                                  atomic_fetch_add_explicit(
+                                                      &etch_scroll_event_count, 1,
+                                                      memory_order_relaxed);
+                                                  if (!event.hasPreciseScrollingDeltas) {
+                                                    deltaY *= 18.0;
+                                                  }
+                                                  atomic_fetch_add_explicit(
+                                                      &etch_scroll_distance_millipoints,
+                                                      (int64_t)llround(deltaY * 1000.0),
+                                                      memory_order_relaxed);
+                                                }];
+    }
+    started = etch_scroll_monitor != nil;
+  };
+  if ([NSThread isMainThread]) {
+    start();
+  } else {
+    dispatch_sync(dispatch_get_main_queue(), start);
+  }
+  return started ? 0 : -1;
+}
+
+void etch_scroll_monitor_set_region(double x, double y, double width,
+                                    double height) {
+  os_unfair_lock_lock(&etch_scroll_region_lock);
+  etch_scroll_region =
+      NSMakeRect(x, y, MAX(width, 0), MAX(height, 0));
+  etch_scroll_region_is_set =
+      width > 0 && height > 0;
+  os_unfair_lock_unlock(&etch_scroll_region_lock);
+}
+
+uint64_t etch_scroll_event_count_read(void) {
+  return atomic_load_explicit(&etch_scroll_event_count, memory_order_relaxed);
+}
+
+int64_t etch_scroll_distance_millipoints_read(void) {
+  return atomic_load_explicit(&etch_scroll_distance_millipoints,
+                              memory_order_relaxed);
+}
+
+void etch_scroll_monitor_reset(void) {
+  atomic_store_explicit(&etch_scroll_event_count, 0, memory_order_relaxed);
+  atomic_store_explicit(&etch_scroll_distance_millipoints, 0,
+                        memory_order_relaxed);
+}
+
+void etch_scroll_monitor_stop(void) {
+  void (^stop)(void) = ^{
+    if (etch_scroll_monitor != nil) {
+      [NSEvent removeMonitor:etch_scroll_monitor];
+      etch_scroll_monitor = nil;
+    }
+  };
+  if ([NSThread isMainThread]) {
+    stop();
+  } else {
+    dispatch_sync(dispatch_get_main_queue(), stop);
+  }
+}

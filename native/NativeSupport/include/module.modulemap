@@ -1,0 +1,4 @@
+module CEtchNativeSupport {
+    umbrella header "EtchNativeSupport.h"
+    export *
+}
