@@ -274,7 +274,10 @@ public struct HomeView: View {
                 HStack(spacing: 8) {
                     Text("Etch")
                         .font(.system(size: 24, weight: .bold, design: .rounded))
-                    Text("2.0.1")
+                    Text(
+                        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+                            ?? "2.0.2"
+                    )
                         .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 7)
