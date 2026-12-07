@@ -2,6 +2,22 @@
 
 本文件记录 Etch 的所有重要变更，格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [2.0.2] - 2026-12-07
+
+### Fixed
+- **修复长截图在远程桌面 / 屏幕共享下控制浮窗完全不可见的问题**：移除 `ScrollHUDController` 面板的 `sharingType = .none`（Etch 自身的 ScreenCaptureKit 采集已按目标窗口或进程排除隔离），并显式设置 `hidesOnDeactivate = false`、`isFloatingPanel = true`、`isReleasedWhenClosed = false`。
+- **修复 `SCStream` 外部停止导致长截图会话卡死**：打通 `EtchNativeSupport` 到 `ScrollCaptureSession` 的 `stream:didStopWithError:` 回调（以 `os_unfair_lock` 与原子停止态保证并发安全）；通过系统控制中心停止共享（`-3817`）时自动收尾并打开编辑器，其他意外中断自动切换兼容采集并给出告警。
+- **修复 Rust `Color::from_hex` 非 ASCII UTF-8 切片 panic**，消除 Rust FFI 与拼接器生产路径 `.expect()` 和未校验切片/索引，补齐 `// SAFETY:` 契约并拆分 `find_scroll_step` 通过 `clippy::cognitive_complexity` 检查。
+- **修复 Objective-C 静态分析告警与超时数据竞争**：消除 `etch_overlay.m` 中 4 处 Clang Static Analyzer CoreFoundation 引用计数告警，修复 `etch_capture.m` 中信号量超时后的并发读取竞争。
+- **消除 Swift 生产路径强制解包与并发隐患**：移除 `Persistence.swift` / `RustCore.swift` 中的强制解包，补齐图像尺寸乘法溢出校验，将 `HotKeyManager` 隔离至 `@MainActor` 以通过 `-strict-concurrency=complete`。
+
+### Added
+- **完善长截图全流程开始 / 进行中 / 结束视觉与菜单栏反馈**：
+  - 选区覆盖层点击「开始长截图」后即时显示启动中提示（支持 `Esc` 取消）；
+  - 长截图进行中在选区外缘显示不拦截鼠标事件的蓝色边框，并在菜单栏展示「长截图」活动状态与「完成长截图 / 自动滚动 / 取消长截图」动态控制项；
+  - 结束阶段浮窗即时切换「正在整理长截图…」，完成后在编辑器内弹出尺寸确认胶囊提示。
+- **升级多栈质量门禁**：`Package.swift` 为 `CEtchNativeSupport` 启用 `-Wall -Wextra`，`scripts/test-native.sh` 启用 `clippy::perf` 与 `clippy::cognitive_complexity`。
+
 ## [2.0.1] - 2026-12-03
 
 ### Added
