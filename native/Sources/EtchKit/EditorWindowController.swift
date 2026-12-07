@@ -110,6 +110,10 @@ public final class EditorWindowController: NSWindowController, NSWindowDelegate 
         window?.makeFirstResponder(canvas)
     }
 
+    func showCompletionFeedback(_ message: String) {
+        showFeedback(message, error: false, duration: 2.8)
+    }
+
     func focus() {
         if #available(macOS 14, *) { NSApp.activate() } else { NSApp.activate(ignoringOtherApps: true) }
         window?.deminiaturize(nil)
@@ -945,6 +949,7 @@ private final class ToolbarHoverHint: NSView {
         addSubview(label)
     }
 
+    @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }

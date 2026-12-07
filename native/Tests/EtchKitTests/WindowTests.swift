@@ -595,6 +595,164 @@ final class WindowTests: XCTestCase {
         XCTAssertEqual(small.height, source.cgImage.height)
     }
 
+    func testScrollHUDRemainsShareableAndShowsCaptureRegionBorder() throws {
+        _ = NSApplication.shared
+        let existing = Set(NSApplication.shared.windows.map(ObjectIdentifier.init))
+        let hud = ScrollHUDController()
+        let selection = CGRect(x: 120, y: 120, width: 320, height: 240)
+        hud.show(targetPID: nil, selectionRect: selection)
+        defer { hud.hide() }
+
+        let created = NSApplication.shared.windows.filter { !existing.contains(ObjectIdentifier($0)) }
+        let panel = try XCTUnwrap(created.compactMap { $0 as? NSPanel }.first)
+        XCTAssertTrue(panel.isVisible)
+        XCTAssertNotEqual(panel.sharingType, .none, "Scroll HUD must remain visible in remote desktop and screen sharing sessions")
+        XCTAssertFalse(panel.hidesOnDeactivate)
+        XCTAssertTrue(panel.isFloatingPanel)
+        XCTAssertFalse(panel.isReleasedWhenClosed)
+
+        let border = try XCTUnwrap(
+            created.first { $0 !== panel && $0.ignoresMouseEvents },
+            "Scroll capture must display a click-through border around the active capture region"
+        )
+        XCTAssertTrue(border.isVisible)
+        XCTAssertNotEqual(border.sharingType, .none)
+        let expectedRect = NativeImage.appKitRect(fromQuartz: selection)
+        XCTAssertTrue(border.frame.contains(expectedRect))
+
+        hud.markFinishing()
+        let finishingLabels = allSubviews(of: panel.contentView)
+            .compactMap { $0 as? NSTextField }
+            .map(\.stringValue)
+        XCTAssertTrue(finishingLabels.contains { $0.contains("正在整理长截图") })
+        let buttons = allSubviews(of: panel.contentView).compactMap { $0 as? NSButton }
+        XCTAssertFalse(buttons.isEmpty)
+        XCTAssertTrue(buttons.allSatisfy { !$0.isEnabled })
+
+        hud.hide()
+        XCTAssertFalse(panel.isVisible)
+        XCTAssertFalse(border.isVisible)
+    }
+
+    func testScrollSessionFinishesCleanlyWhenUserStopsScreenCaptureStream() throws {
+        let initial = try XCTUnwrap(RustStitcher.makeImage(
+            data: Data(repeating: 180, count: 64 * 64 * 4),
+            width: 64,
+            height: 64
+        ))
+        let finishing = expectation(description: "scroll session signaled finishing")
+        let completed = expectation(description: "scroll session completed after user stopped stream")
+        let session = try ScrollCaptureSession(
+            initial: initial,
+            globalRect: CGRect(x: 100, y: 100, width: 64, height: 64),
+            previousPID: nil,
+            targetWindowID: nil,
+            progress: { _, _ in },
+            activity: {},
+            preview: { _, _ in },
+            autoScrollChanged: { _ in },
+            notice: { _, _ in },
+            ready: {},
+            finishing: { finishing.fulfill() },
+            completion: { result in
+                switch result {
+                case .success(let output):
+                    XCTAssertEqual(output.image.width, 64)
+                    XCTAssertEqual(output.image.height, 64)
+                    completed.fulfill()
+                case .failure(let error):
+                    XCTFail("Expected clean completion on user-stopped stream, got \(error)")
+                }
+            }
+        )
+
+        session.handleStreamStopped(errorCode: ScrollCaptureSession.userStoppedStreamErrorCode, message: "User stopped")
+        wait(for: [finishing, completed], timeout: 2, enforceOrder: true)
+    }
+
+    func testScrollSessionWarnsWhenStreamStopsUnexpectedly() throws {
+        let initial = try XCTUnwrap(RustStitcher.makeImage(
+            data: Data(repeating: 180, count: 64 * 64 * 4),
+            width: 64,
+            height: 64
+        ))
+        var notices: [(String, Bool)] = []
+        var completed = false
+        let session = try ScrollCaptureSession(
+            initial: initial,
+            globalRect: CGRect(x: 100, y: 100, width: 64, height: 64),
+            previousPID: nil,
+            targetWindowID: nil,
+            progress: { _, _ in },
+            activity: {},
+            preview: { _, _ in },
+            autoScrollChanged: { _ in },
+            notice: { message, warning in notices.append((message, warning)) },
+            ready: {},
+            completion: { _ in completed = true }
+        )
+        defer { session.cancel() }
+
+        session.handleStreamStopped(errorCode: -3805, message: "Display disconnected")
+        XCTAssertFalse(completed)
+        XCTAssertTrue(notices.contains { $0.1 && $0.0.contains("连续采集已中断") })
+    }
+
+    func testStatusMenuExposesActiveScrollControlsDuringScrollCapture() {
+        _ = NSApplication.shared
+        let controller = AppController()
+        let menu = NSMenu()
+
+        controller.rebuildStatusMenu(menu, scrollActive: true, captureActive: true, autoScrolling: false)
+        let activeTitles = menu.items.map(\.title)
+        XCTAssertTrue(activeTitles.contains("● 正在滚动长截图"))
+        XCTAssertTrue(activeTitles.contains("完成长截图"))
+        XCTAssertTrue(activeTitles.contains("开启自动滚动"))
+        XCTAssertTrue(activeTitles.contains("取消长截图"))
+
+        controller.rebuildStatusMenu(menu, scrollActive: false, captureActive: false, autoScrolling: false)
+        let idleTitles = menu.items.map(\.title)
+        XCTAssertTrue(idleTitles.contains("滚动长截图"))
+        XCTAssertFalse(idleTitles.contains("完成长截图"))
+    }
+
+    func testScrollOverlayShowsStartingFeedbackWhenScrollConfirmed() throws {
+        let started = expectation(description: "scroll capture requested")
+        let canceled = expectation(description: "scroll capture startup canceled with Esc")
+        let (overlay, view) = try makeOverlay(scrollIntent: true) { action, _ in
+            switch action {
+            case .scroll: started.fulfill()
+            case .cancel: canceled.fulfill()
+            case .confirm: XCTFail("unexpected normal confirm")
+            }
+        }
+        defer { overlay.dismiss() }
+
+        sendMouse(.leftMouseDown, to: view, at: CGPoint(x: 40, y: 60))
+        sendMouse(.leftMouseUp, to: view, at: CGPoint(x: 200, y: 200))
+        let startButton = try XCTUnwrap(
+            allSubviews(of: view).compactMap { $0 as? NSButton }.first { $0.title == "开始长截图" }
+        )
+        startButton.performClick(nil)
+
+        XCTAssertTrue(
+            startButton.title.contains("正在启动"),
+            "Confirm button should show starting state while ScreenCaptureKit initializes"
+        )
+        XCTAssertFalse(startButton.isEnabled)
+        let visibleHints = allSubviews(of: view)
+            .compactMap { $0 as? NSTextField }
+            .filter { !$0.isHiddenOrHasHiddenAncestor }
+            .map(\.stringValue)
+        XCTAssertTrue(
+            visibleHints.contains { $0.contains("正在启动长截图") },
+            "Overlay should display visible startup feedback after clicking start"
+        )
+
+        sendKey(53, to: view)
+        wait(for: [started, canceled], timeout: 1, enforceOrder: true)
+    }
+
     private func makePinWindow() -> PinWindowController {
         _ = NSApplication.shared
         var pixels = Data()

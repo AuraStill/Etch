@@ -13,12 +13,15 @@ public final class AppController: NSObject {
     private let captureCoordinator = CaptureCoordinator()
 
     private var statusItem: NSStatusItem?
+    private var statusMenu: NSMenu?
     private var homeWindowController: HomeWindowController?
     private var editorWindowController: EditorWindowController?
     private var settingsWindowController: SettingsWindowController?
     private var quickPreviewController: PinWindowController?
     private var quickPreviewWorkItem: DispatchWorkItem?
     private var restoreHomeAfterCapture = false
+    private var scrollSessionActive = false
+    private var scrollAutoScrolling = false
     private var historyImageTask: Task<Void, Never>?
     private let delayedCapture = DelayedCaptureController()
     private let scrollHUD = ScrollHUDController()
@@ -58,6 +61,9 @@ public final class AppController: NSObject {
         delayedCapture.clear()
         historyImageTask?.cancel()
         quickPreviewWorkItem?.cancel()
+        scrollSessionActive = false
+        scrollAutoScrolling = false
+        updateStatusItemForScrollCapture(active: false)
         captureCoordinator.cancelScrollCapture()
         scrollHUD.hide()
         HotKeyManager.shared.unregister()
@@ -160,11 +166,18 @@ public final class AppController: NSObject {
             self?.hideHomeForCapture()
         }
         captureCoordinator.onCancel = { [weak self] in
+            self?.endScrollIndicatorState()
             self?.scrollHUD.hide()
             self?.returnFromCapture()
         }
         captureCoordinator.onScrollSessionStarted = { [weak self] pid, rect in
+            self?.scrollSessionActive = true
+            self?.scrollAutoScrolling = false
+            self?.updateStatusItemForScrollCapture(active: true)
             self?.scrollHUD.show(targetPID: pid, selectionRect: rect)
+        }
+        captureCoordinator.onScrollSessionFinishing = { [weak self] in
+            self?.scrollHUD.markFinishing()
         }
         captureCoordinator.onScrollProgress = { [weak self] accepted, fallback in
             self?.scrollHUD.updateProgress(accepted: accepted, fallback: fallback)
@@ -176,23 +189,27 @@ public final class AppController: NSObject {
             self?.scrollHUD.markScrollActivity()
         }
         captureCoordinator.onAutoScrollChanged = { [weak self] isAutoScrolling in
+            self?.scrollAutoScrolling = isAutoScrolling
             self?.scrollHUD.setAutoScrolling(isAutoScrolling)
         }
         captureCoordinator.onScrollNotice = { [weak self] message, warning in
             self?.scrollHUD.updateNotice(message, warning: warning)
         }
         captureCoordinator.onError = { [weak self] error in
+            self?.endScrollIndicatorState()
             self?.scrollHUD.hide()
             self?.presentError(error)
             self?.showHome()
         }
         captureCoordinator.onComplete = { [weak self] output in
+            let fromScroll = self?.scrollSessionActive ?? false
+            self?.endScrollIndicatorState()
             self?.scrollHUD.hide()
-            self?.openEditor(output)
+            self?.openEditor(output, fromScrollCapture: fromScroll)
         }
     }
 
-    private func openEditor(_ output: CaptureOutput) {
+    private func openEditor(_ output: CaptureOutput, fromScrollCapture: Bool = false) {
         do {
             let controller = try EditorWindowController(
                 capture: EditorCapture(
@@ -212,6 +229,11 @@ public final class AppController: NSObject {
                 self?.showQuickPreview(image)
             }
             controller.show()
+            if fromScrollCapture, output.warning == nil {
+                controller.showCompletionFeedback(
+                    "长截图已完成（\(output.image.width) × \(output.image.height)）"
+                )
+            }
             PerformanceProbe.mark("editor_ready")
         } catch {
             presentError(error)
@@ -374,6 +396,64 @@ public final class AppController: NSObject {
             button.toolTip = "Etch 截图"
         }
         let menu = NSMenu()
+        menu.delegate = self
+        rebuildStatusMenu(menu, scrollActive: false, captureActive: false, autoScrolling: false)
+        item.menu = menu
+        statusMenu = menu
+        statusItem = item
+    }
+
+    private func endScrollIndicatorState() {
+        scrollSessionActive = false
+        scrollAutoScrolling = false
+        updateStatusItemForScrollCapture(active: false)
+    }
+
+    func updateStatusItemForScrollCapture(active: Bool) {
+        guard let item = statusItem else { return }
+        if active {
+            item.length = NSStatusItem.variableLength
+            item.button?.title = " 长截图"
+            item.button?.toolTip = "Etch · 正在滚动长截图（点按菜单可完成或取消）"
+        } else {
+            item.length = NSStatusItem.squareLength
+            item.button?.title = ""
+            item.button?.toolTip = "Etch 截图"
+        }
+    }
+
+    func rebuildStatusMenu(
+        _ menu: NSMenu,
+        scrollActive: Bool,
+        captureActive: Bool,
+        autoScrolling: Bool
+    ) {
+        menu.removeAllItems()
+        if scrollActive {
+            let status = NSMenuItem(title: "● 正在滚动长截图", action: nil, keyEquivalent: "")
+            status.isEnabled = false
+            menu.addItem(status)
+            menu.addItem(.separator())
+            menu.addItem(menuItem("完成长截图", action: #selector(finishActiveScrollCapture)))
+            menu.addItem(menuItem(
+                autoScrolling ? "停止自动滚动" : "开启自动滚动",
+                action: #selector(toggleActiveAutoScroll)
+            ))
+            menu.addItem(menuItem("取消长截图", action: #selector(cancelActiveCapture)))
+            menu.addItem(.separator())
+            menu.addItem(menuItem("完全退出", action: #selector(quit)))
+            return
+        }
+        if captureActive {
+            let status = NSMenuItem(title: "正在选区截图…", action: nil, keyEquivalent: "")
+            status.isEnabled = false
+            menu.addItem(status)
+            menu.addItem(.separator())
+            menu.addItem(menuItem("取消当前截图", action: #selector(cancelActiveCapture)))
+            menu.addItem(.separator())
+            menu.addItem(menuItem("完全退出", action: #selector(quit)))
+            return
+        }
         menu.addItem(menuItem("打开 Etch", action: #selector(showHome)))
         menu.addItem(menuItem("截图", action: #selector(captureNormal)))
         menu.addItem(menuItem("延迟 3 秒截图", action: #selector(captureDelayed)))
@@ -382,8 +462,18 @@ public final class AppController: NSObject {
         menu.addItem(menuItem("设置…", action: #selector(showSettings)))
         menu.addItem(.separator())
         menu.addItem(menuItem("完全退出", action: #selector(quit)))
-        item.menu = menu
-        statusItem = item
+    }
+
+    @objc private func finishActiveScrollCapture() {
+        captureCoordinator.finishScrollCapture()
+    }
+
+    @objc private func toggleActiveAutoScroll() {
+        captureCoordinator.toggleAutoScroll()
+    }
+
+    @objc private func cancelActiveCapture() {
+        captureCoordinator.cancelScrollCapture()
     }
 
     private func configureMainMenu() {
@@ -498,6 +588,18 @@ public final class AppController: NSObject {
             // Older launch paths cannot exclude this process from the capture.
             NSApplication.shared.hide(nil)
         }
+    }
+}
+
+extension AppController: NSMenuDelegate {
+    public func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu === statusMenu else { return }
+        rebuildStatusMenu(
+            menu,
+            scrollActive: scrollSessionActive || captureCoordinator.isScrollCaptureActive,
+            captureActive: captureCoordinator.isActive,
+            autoScrolling: scrollAutoScrolling
+        )
     }
 }
 

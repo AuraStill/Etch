@@ -27,6 +27,7 @@ public final class CaptureCoordinator {
     public var onWillCapture: (() -> Void)?
     public var onCancel: (() -> Void)?
     public var onScrollSessionStarted: ((pid_t?, CGRect) -> Void)?
+    public var onScrollSessionFinishing: (() -> Void)?
     public var onScrollProgress: ((Int, Int) -> Void)?
     public var onScrollActivity: (() -> Void)?
     public var onScrollPreview: ((EtchImage, UInt32) -> Void)?
@@ -35,6 +36,7 @@ public final class CaptureCoordinator {
     public var onError: ((Error) -> Void)?
     public var onComplete: ((CaptureOutput) -> Void)?
     public var isActive: Bool { captureID != nil }
+    public var isScrollCaptureActive: Bool { scrollSession != nil }
 
     private let ensurePermission: () -> Bool
     private let displayUnderMouse: () -> DisplayGeometry?
@@ -277,6 +279,9 @@ public final class CaptureCoordinator {
                 self.dismissOverlay()
                 self.screenImage = nil
                 self.onScrollSessionStarted?(targetPID, quartzRect)
+            } finishing: { [weak self] in
+                guard let self, self.captureID == captureID else { return }
+                self.onScrollSessionFinishing?()
             } completion: { [weak self] result in
                 guard let self, self.captureID == captureID else { return }
                 switch result {
