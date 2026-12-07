@@ -25,6 +25,9 @@ final class DelayedCaptureController: NSObject {
         panel.backgroundColor = .clear
         panel.isOpaque = false
         panel.hasShadow = true
+        panel.hidesOnDeactivate = false
+        panel.isFloatingPanel = true
+        panel.isReleasedWhenClosed = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
         let root = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: 214, height: 54))

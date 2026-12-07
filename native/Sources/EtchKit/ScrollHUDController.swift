@@ -8,14 +8,18 @@ final class ScrollHUDController: NSObject {
     var onCancel: (() -> Void)?
 
     private var panel: NSPanel?
+    private var selectionBorderWindow: NSWindow?
     private weak var statusLabel: NSTextField?
     private weak var noticeLabel: NSTextField?
     private weak var previewView: NSImageView?
     private weak var autoScrollButton: NSButton?
+    private weak var doneButton: NSButton?
+    private weak var cancelButton: NSButton?
     private var targetName = "页面"
     private var stickyWarning: String?
     private var isAutoScrolling = false
     private var hasActivity = false
+    private var isFinishing = false
 
     func show(targetPID: pid_t?, selectionRect: CGRect) {
         hide()
@@ -41,6 +45,7 @@ final class ScrollHUDController: NSObject {
 
         isAutoScrolling = false
         hasActivity = false
+        isFinishing = false
         let width = placement.frame.width
         let height = placement.frame.height
         let panel = NSPanel(
@@ -49,11 +54,16 @@ final class ScrollHUDController: NSObject {
             backing: .buffered,
             defer: false
         )
-        panel.level = .floating
+        panel.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
         panel.backgroundColor = .clear
         panel.isOpaque = false
         panel.hasShadow = true
-        panel.sharingType = .none
+        panel.hidesOnDeactivate = false
+        panel.isFloatingPanel = true
+        panel.isReleasedWhenClosed = false
+        // Do NOT set sharingType = .none: Etch's own ScreenCaptureKit pipelines
+        // already exclude this process or capture only the target window, while
+        // .none hides the HUD completely over remote desktop / screen sharing.
         panel.isMovableByWindowBackground = true
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
@@ -116,30 +126,48 @@ final class ScrollHUDController: NSObject {
         )
         done.frame = NSRect(x: 132, y: 13, width: 72, height: 32)
         root.addSubview(done)
+        doneButton = done
 
         let cancel = makeButton(title: "取消", symbol: "xmark", action: #selector(handleCancel))
         cancel.frame = NSRect(x: 212, y: 13, width: 68, height: 32)
         root.addSubview(cancel)
+        cancelButton = cancel
 
         panel.contentView = root
         panel.setFrame(placement.frame, display: false)
+        showSelectionBorder(around: selection)
         panel.orderFrontRegardless()
         self.panel = panel
     }
 
     func hide() {
+        selectionBorderWindow?.close()
+        selectionBorderWindow = nil
         panel?.close()
         panel = nil
         statusLabel = nil
         previewView = nil
         autoScrollButton = nil
+        doneButton = nil
+        cancelButton = nil
         noticeLabel = nil
         stickyWarning = nil
         isAutoScrolling = false
         hasActivity = false
+        isFinishing = false
+    }
+
+    func markFinishing() {
+        isFinishing = true
+        statusLabel?.stringValue = "\(targetName) · 正在整理长截图…"
+        noticeLabel?.stringValue = "正在等待页面停止并整理长图…"
+        autoScrollButton?.isEnabled = false
+        doneButton?.isEnabled = false
+        cancelButton?.isEnabled = false
     }
 
     func updateProgress(accepted: Int, fallback: Int) {
+        guard !isFinishing else { return }
         if accepted > 0 {
             statusLabel?.stringValue = "\(targetName) · 已拼接 \(accepted) 帧"
         } else if hasActivity {
@@ -156,12 +184,43 @@ final class ScrollHUDController: NSObject {
             cgImage: image.cgImage,
             size: NSSize(width: CGFloat(image.width), height: CGFloat(image.height))
         )
+        guard !isFinishing else { return }
         statusLabel?.stringValue = "\(targetName) · \(outputHeight) px"
     }
 
     func markScrollActivity() {
         hasActivity = true
+        guard !isFinishing else { return }
         statusLabel?.stringValue = "\(targetName) · 已检测到滚动，正在对齐"
+    }
+
+    private func showSelectionBorder(around selection: CGRect) {
+        guard selection.width >= 2, selection.height >= 2 else { return }
+        // Draw the active-capture outline strictly outside the capture rect so
+        // it never covers captured pixels on any fallback capture path.
+        let margin: CGFloat = 4
+        let borderFrame = selection.insetBy(dx: -margin, dy: -margin)
+        let window = NSWindow(
+            contentRect: borderFrame,
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.level = .floating
+        window.backgroundColor = .clear
+        window.isOpaque = false
+        window.hasShadow = false
+        window.ignoresMouseEvents = true
+        window.hidesOnDeactivate = false
+        window.isReleasedWhenClosed = false
+        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        let borderView = ScrollRegionBorderView(
+            frame: NSRect(origin: .zero, size: borderFrame.size)
+        )
+        window.contentView = borderView
+        window.setFrame(borderFrame, display: true)
+        window.orderFrontRegardless()
+        selectionBorderWindow = window
     }
 
     func setAutoScrolling(_ active: Bool) {
@@ -201,4 +260,19 @@ final class ScrollHUDController: NSObject {
     @objc private func handleToggleAutoScroll() { onToggleAutoScroll?() }
     @objc private func handleFinish() { onFinish?() }
     @objc private func handleCancel() { onCancel?() }
+}
+
+private final class ScrollRegionBorderView: NSView {
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        let outer = NSBezierPath(roundedRect: bounds.insetBy(dx: 1.5, dy: 1.5), xRadius: 4, yRadius: 4)
+        outer.lineWidth = 2.5
+        NSColor(srgbRed: 0.10, green: 0.54, blue: 1.0, alpha: 0.92).setStroke()
+        outer.stroke()
+
+        let inner = NSBezierPath(roundedRect: bounds.insetBy(dx: 3.0, dy: 3.0), xRadius: 3, yRadius: 3)
+        inner.lineWidth = 1.0
+        NSColor.white.withAlphaComponent(0.72).setStroke()
+        inner.stroke()
+    }
 }

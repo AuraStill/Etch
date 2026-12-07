@@ -23,6 +23,9 @@ typedef void (*EtchStreamFrameCallback)(uint8_t *pixels, size_t length,
                                         uint32_t width, uint32_t height,
                                         void *context);
 
+typedef void (*EtchStreamStoppedCallback)(int32_t error_code,
+                                          const char *message, void *context);
+
 typedef void (*EtchOverlayActionCallback)(int32_t action, double x, double y,
                                           double width, double height,
                                           void *context);
@@ -66,11 +69,12 @@ int32_t etch_capture_target_at_point(double x, double y, int32_t preferred_pid,
 
 EtchScrollStreamHandle *etch_scroll_stream_start(
     double x, double y, double width, double height, uint32_t frames_per_second,
-    EtchStreamFrameCallback callback, void *context, char **error);
+    EtchStreamFrameCallback callback, EtchStreamStoppedCallback stopped_callback,
+    void *context, char **error);
 EtchScrollStreamHandle *etch_scroll_stream_start_window(
     uint32_t window_id, double x, double y, double width, double height,
-    uint32_t frames_per_second, EtchStreamFrameCallback callback, void *context,
-    char **error);
+    uint32_t frames_per_second, EtchStreamFrameCallback callback,
+    EtchStreamStoppedCallback stopped_callback, void *context, char **error);
 void etch_scroll_stream_stop(EtchScrollStreamHandle *handle);
 
 int32_t etch_overlay_install(

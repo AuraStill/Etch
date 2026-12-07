@@ -35,6 +35,9 @@ typedef void (*EtchStreamFrameCallback)(uint8_t *pixels, size_t length,
                                         uint32_t width, uint32_t height,
                                         void *context);
 
+typedef void (*EtchStreamStoppedCallback)(int32_t error_code,
+                                          const char *message, void *context);
+
 typedef struct {
   void *object;
 } EtchScrollStreamHandle;
@@ -173,9 +176,10 @@ static CGImageRef etch_capture_sck_image_sync(
       }
       return NULL;
     }
-    // Completion raced with timeout and won; wait briefly for its signal.
-    dispatch_semaphore_wait(
-        captured, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC));
+    // Completion raced with timeout and won CAS; wait until it finishes
+    // writing box->image / box->error and signals `captured` (microseconds)
+    // so reads below strictly happen-after its writes.
+    dispatch_semaphore_wait(captured, DISPATCH_TIME_FOREVER);
   }
   if (error_out != NULL) {
     *error_out = box->error;
@@ -185,15 +189,29 @@ static CGImageRef etch_capture_sck_image_sync(
   return result;
 }
 
-@interface EtchRegionFrameOutput : NSObject <SCStreamOutput, SCStreamDelegate>
+@interface EtchRegionFrameOutput : NSObject <SCStreamOutput, SCStreamDelegate> {
+@public
+  os_unfair_lock _callback_lock;
+  _Atomic(bool) _stream_stopped;
+}
 @property(nonatomic, strong) SCStream *stream;
 @property(nonatomic) dispatch_queue_t sample_queue;
 @property(nonatomic) EtchStreamFrameCallback callback;
+@property(nonatomic) EtchStreamStoppedCallback stopped_callback;
 @property(nonatomic) void *callback_context;
 @property(atomic) BOOL accepts_frames;
 @end
 
 @implementation EtchRegionFrameOutput
+
+- (instancetype)init {
+  self = [super init];
+  if (self != nil) {
+    _callback_lock = OS_UNFAIR_LOCK_INIT;
+    atomic_init(&_stream_stopped, false);
+  }
+  return self;
+}
 
 - (void)stream:(SCStream *)stream
     didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
@@ -254,10 +272,23 @@ static CGImageRef etch_capture_sck_image_sync(
 }
 
 - (void)stream:(__unused SCStream *)stream didStopWithError:(NSError *)error {
+  atomic_store_explicit(&_stream_stopped, true, memory_order_release);
   self.accepts_frames = NO;
   if (error != nil) {
-    NSLog(@"Etch SCStream stopped with error: %@", error.localizedDescription);
+    NSLog(@"Etch SCStream stopped with error (%ld): %@", (long)error.code,
+          error.localizedDescription);
   }
+  os_unfair_lock_lock(&_callback_lock);
+  EtchStreamStoppedCallback stopped = self.stopped_callback;
+  void *context = self.callback_context;
+  self.stopped_callback = NULL;
+  if (stopped != NULL) {
+    int32_t code = error != nil ? (int32_t)error.code : 0;
+    const char *message =
+        error != nil ? error.localizedDescription.UTF8String : NULL;
+    stopped(code, message, context);
+  }
+  os_unfair_lock_unlock(&_callback_lock);
 }
 
 @end
@@ -784,8 +815,8 @@ int32_t etch_capture_target_at_point(double x, double y, int32_t preferred_pid,
 
 static EtchScrollStreamHandle *etch_scroll_stream_start_modern(
     uint32_t target_window_id, double x, double y, double width, double height,
-    uint32_t frames_per_second, EtchStreamFrameCallback callback, void *context,
-    char **error)
+    uint32_t frames_per_second, EtchStreamFrameCallback callback,
+    EtchStreamStoppedCallback stopped_callback, void *context, char **error)
     API_AVAILABLE(macos(13.0)) {
   if (callback == NULL || width < 2 || height < 2 || error == NULL) {
     if (error != NULL) {
@@ -889,6 +920,7 @@ static EtchScrollStreamHandle *etch_scroll_stream_start_modern(
   output.sample_queue = dispatch_queue_create(
       "com.etch.screenshot.scroll-stream", DISPATCH_QUEUE_SERIAL);
   output.callback = callback;
+  output.stopped_callback = NULL;
   output.callback_context = context;
   output.stream = [[SCStream alloc] initWithFilter:filter
                                      configuration:configuration
@@ -910,11 +942,16 @@ static EtchScrollStreamHandle *etch_scroll_stream_start_modern(
     start_error = capture_error;
     dispatch_semaphore_signal(started);
   }];
-  if (dispatch_semaphore_wait(
-          started, dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC)) != 0 ||
-      start_error != nil) {
-    *error = copy_error(start_error.localizedDescription
-                            ?: @"Timed out while starting ScreenCaptureKit");
+  const BOOL timed_out =
+      dispatch_semaphore_wait(
+          started, dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC)) != 0;
+  // Only read `start_error` when the semaphore was signaled (happens-before);
+  // touching it after a timeout would race with a late completion handler.
+  if (timed_out || start_error != nil) {
+    *error = copy_error(
+        timed_out ? @"Timed out while starting ScreenCaptureKit"
+                  : (start_error.localizedDescription
+                         ?: @"Unable to start ScreenCaptureKit stream"));
     output.accepts_frames = NO;
     [output.stream stopCaptureWithCompletionHandler:nil];
     [output.stream removeStreamOutput:output
@@ -924,10 +961,16 @@ static EtchScrollStreamHandle *etch_scroll_stream_start_modern(
     return NULL;
   }
 
+  os_unfair_lock_lock(&output->_callback_lock);
+  output.stopped_callback = stopped_callback;
   output.accepts_frames = YES;
+  os_unfair_lock_unlock(&output->_callback_lock);
   EtchScrollStreamHandle *handle = calloc(1, sizeof(*handle));
   if (handle == NULL) {
+    os_unfair_lock_lock(&output->_callback_lock);
     output.accepts_frames = NO;
+    output.stopped_callback = NULL;
+    os_unfair_lock_unlock(&output->_callback_lock);
     [output.stream stopCaptureWithCompletionHandler:nil];
     *error = copy_error(@"Unable to allocate scroll stream handle");
     return NULL;
@@ -938,10 +981,12 @@ static EtchScrollStreamHandle *etch_scroll_stream_start_modern(
 
 EtchScrollStreamHandle *etch_scroll_stream_start(
     double x, double y, double width, double height, uint32_t frames_per_second,
-    EtchStreamFrameCallback callback, void *context, char **error) {
+    EtchStreamFrameCallback callback, EtchStreamStoppedCallback stopped_callback,
+    void *context, char **error) {
   if (@available(macOS 13.0, *)) {
-    return etch_scroll_stream_start_modern(
-        0, x, y, width, height, frames_per_second, callback, context, error);
+    return etch_scroll_stream_start_modern(0, x, y, width, height,
+                                           frames_per_second, callback,
+                                           stopped_callback, context, error);
   }
   if (error != NULL) {
     *error = copy_error(@"ScreenCaptureKit streaming requires macOS 13");
@@ -951,12 +996,12 @@ EtchScrollStreamHandle *etch_scroll_stream_start(
 
 EtchScrollStreamHandle *etch_scroll_stream_start_window(
     uint32_t window_id, double x, double y, double width, double height,
-    uint32_t frames_per_second, EtchStreamFrameCallback callback, void *context,
-    char **error) {
+    uint32_t frames_per_second, EtchStreamFrameCallback callback,
+    EtchStreamStoppedCallback stopped_callback, void *context, char **error) {
   if (@available(macOS 13.0, *)) {
-    return etch_scroll_stream_start_modern(
-        window_id, x, y, width, height, frames_per_second, callback, context,
-        error);
+    return etch_scroll_stream_start_modern(window_id, x, y, width, height,
+                                           frames_per_second, callback,
+                                           stopped_callback, context, error);
   }
   if (error != NULL) {
     *error = copy_error(@"ScreenCaptureKit streaming requires macOS 13");
@@ -971,19 +1016,24 @@ void etch_scroll_stream_stop(EtchScrollStreamHandle *handle) {
   EtchRegionFrameOutput *output =
       (__bridge_transfer EtchRegionFrameOutput *)handle->object;
   handle->object = NULL;
+  os_unfair_lock_lock(&output->_callback_lock);
   output.accepts_frames = NO;
+  output.stopped_callback = NULL;
+  os_unfair_lock_unlock(&output->_callback_lock);
   // The output callback context points at an unretained Swift sink. Drain the
   // serial sample queue before releasing the output so an already enqueued
   // callback cannot retain a dangling context pointer.
   dispatch_sync(output.sample_queue, ^{
   });
-  dispatch_semaphore_t stopped = dispatch_semaphore_create(0);
-  [output.stream
-      stopCaptureWithCompletionHandler:^(__unused NSError *capture_error) {
-        dispatch_semaphore_signal(stopped);
-      }];
-  dispatch_semaphore_wait(stopped,
-                          dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+  if (!atomic_load_explicit(&output->_stream_stopped, memory_order_acquire)) {
+    dispatch_semaphore_t stopped = dispatch_semaphore_create(0);
+    [output.stream
+        stopCaptureWithCompletionHandler:^(__unused NSError *capture_error) {
+          dispatch_semaphore_signal(stopped);
+        }];
+    dispatch_semaphore_wait(stopped,
+                            dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+  }
   [output.stream removeStreamOutput:output
                                type:SCStreamOutputTypeScreen
                               error:nil];

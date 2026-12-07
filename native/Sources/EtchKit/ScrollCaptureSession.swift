@@ -70,6 +70,7 @@ final class ScrollCaptureSession {
 
     static let primaryStrategy: ScrollCaptureSamplingStrategy = .screenCaptureKitStream
     static let minimumComfortableHeight: CGFloat = 320
+    static let userStoppedStreamErrorCode: Int32 = -3817
     private static let autoScrollWheelDelta: Int32 = -8
     private static let autoScrollTickInterval: TimeInterval = 0.016
     private static let autoScrollSettleDelay: TimeInterval = 0.36
@@ -127,6 +128,7 @@ final class ScrollCaptureSession {
     private let autoScrollChanged: (Bool) -> Void
     private let onNotice: (String, Bool) -> Void
     private let ready: () -> Void
+    private let finishing: () -> Void
     private let completion: (Result<CaptureOutput, Error>) -> Void
     private let worker = DispatchQueue(label: "com.etch.scroll.worker")
     private let stateLock = NSLock()
@@ -207,6 +209,7 @@ final class ScrollCaptureSession {
         autoScrollChanged: @escaping (Bool) -> Void,
         notice: @escaping (String, Bool) -> Void,
         ready: @escaping () -> Void,
+        finishing: @escaping () -> Void = {},
         completion: @escaping (Result<CaptureOutput, Error>) -> Void
     ) throws {
         self.initial = initial
@@ -219,6 +222,7 @@ final class ScrollCaptureSession {
         self.autoScrollChanged = autoScrollChanged
         self.onNotice = notice
         self.ready = ready
+        self.finishing = finishing
         self.completion = completion
         let stitcher = try RustStitcher(image: initial)
         self.stitcher = stitcher
@@ -388,6 +392,8 @@ final class ScrollCaptureSession {
                         width: width,
                         height: height
                     )
+                } onStopped: { [weak self] errorCode, message in
+                    self?.handleStreamStopped(errorCode: errorCode, message: message)
                 }
             }
             DispatchQueue.main.async { [weak self] in
@@ -754,6 +760,7 @@ final class ScrollCaptureSession {
         }
 
         if hitLimit {
+            finishing()
             finish(.success(CaptureOutput(
                 image: initial,
                 warning: "长截图达到容量上限，已保留当前结果。"
@@ -959,8 +966,23 @@ final class ScrollCaptureSession {
         runAutoScrollStep()
     }
 
-    func finishFromUser() {
+    func handleStreamStopped(errorCode: Int32, message: String?) {
         guard !finished else { return }
+        stateLock.lock()
+        streamStartError = message ?? "SCStream stopped (\(errorCode))"
+        stateLock.unlock()
+        stream = nil
+        if errorCode == Self.userStoppedStreamErrorCode {
+            finishFromUser(captureFinal: false)
+            return
+        }
+        startFallbackSampler()
+        notice("连续采集已中断，已切换兼容采集；点按完成可保留当前画面", warning: true)
+    }
+
+    func finishFromUser(captureFinal: Bool = true) {
+        guard !finished else { return }
+        finishing()
         stopAutoScrolling(notify: false)
         stateLock.lock()
         let hasAcceptedFrame = Self.shouldCaptureFinalFrame(
@@ -975,7 +997,7 @@ final class ScrollCaptureSession {
         stateLock.unlock()
         if hasAcceptedFrame {
             notice("正在等待页面停止并整理长图…")
-            finish(.success(CaptureOutput(image: initial, warning: nil)))
+            finish(.success(CaptureOutput(image: initial, warning: nil)), captureFinal: captureFinal)
         } else {
             finish(.success(CaptureOutput(
                 image: initial,

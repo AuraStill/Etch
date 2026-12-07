@@ -96,6 +96,11 @@ static BOOL overlay_checked_rgba_length(uint32_t width, uint32_t height,
 /// overlay never holds a dangling pointer into transient Swift Data storage.
 static CGImageRef overlay_create_cgimage(const uint8_t *rgba, size_t length,
                                          uint32_t width, uint32_t height,
+                                         CGDataProviderRef *provider_out)
+    CF_RETURNS_RETAINED;
+
+static CGImageRef overlay_create_cgimage(const uint8_t *rgba, size_t length,
+                                         uint32_t width, uint32_t height,
                                          CGDataProviderRef *provider_out) {
   size_t required = 0;
   if (rgba == NULL || !overlay_checked_rgba_length(width, height, &required) ||
@@ -360,12 +365,10 @@ static NSPoint clamped_point(NSPoint point, NSRect bounds) {
     }
     return NO;
   }
-  CGImageRef old_image = self.image;
-  CGDataProviderRef old_provider = self.provider;
-  self.image = image;
-  self.provider = provider;
-  if (old_image != NULL) CGImageRelease(old_image);
-  if (old_provider != NULL) CGDataProviderRelease(old_provider);
+  if (_image != NULL) CGImageRelease(_image);
+  if (_provider != NULL) CGDataProviderRelease(_provider);
+  _image = image;
+  _provider = provider;
   [self setNeedsDisplay:YES];
   return YES;
 }
@@ -681,6 +684,17 @@ static NSPoint clamped_point(NSPoint point, NSRect bounds) {
     return;
   }
   self.selectionCommitted = YES;
+  if (action == ETCH_OVERLAY_SCROLL) {
+    self.hintLabel.stringValue = @"正在启动长截图，请稍候…  ·  Esc 取消";
+    self.hintLabel.hidden = NO;
+    self.hintBar.hidden = NO;
+    self.confirmButton.title = @"正在启动…";
+    self.confirmButton.enabled = NO;
+    self.scrollButton.enabled = NO;
+    self.cancelButton.enabled = NO;
+    [self layoutSubtreeIfNeeded];
+    [self setNeedsDisplay:YES];
+  }
   self.callback(action, NSMinX(self.selection), NSMinY(self.selection),
                 NSWidth(self.selection), NSHeight(self.selection),
                 self.callbackContext);

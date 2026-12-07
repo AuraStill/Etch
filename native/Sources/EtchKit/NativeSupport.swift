@@ -192,8 +192,10 @@ public enum NativeImage {
         if image.width == width, image.height == height {
             return image
         }
-        let rowBytes = Int(width) * 4
-        var data = Data(count: rowBytes * Int(height))
+        let (rowBytes, rowOverflow) = Int(width).multipliedReportingOverflow(by: 4)
+        let (byteCount, byteOverflow) = rowBytes.multipliedReportingOverflow(by: Int(height))
+        guard !rowOverflow, !byteOverflow, byteCount > 0 else { return nil }
+        var data = Data(count: byteCount)
         let drew = data.withUnsafeMutableBytes {
             (raw: UnsafeMutableRawBufferPointer) -> Bool in
             guard let context = CGContext(
@@ -668,9 +670,14 @@ public final class NativeOverlay {
 
 private final class ScrollFrameSink: @unchecked Sendable {
     let receive: (UnsafeMutablePointer<UInt8>, Int, UInt32, UInt32) -> Void
+    let onStopped: ((Int32, String?) -> Void)?
 
-    init(receive: @escaping (UnsafeMutablePointer<UInt8>, Int, UInt32, UInt32) -> Void) {
+    init(
+        receive: @escaping (UnsafeMutablePointer<UInt8>, Int, UInt32, UInt32) -> Void,
+        onStopped: ((Int32, String?) -> Void)?
+    ) {
         self.receive = receive
+        self.onStopped = onStopped
     }
 }
 
@@ -682,9 +689,10 @@ public final class NativeScrollStream {
         windowID: UInt32,
         rect: CGRect,
         fps: UInt32 = 30,
-        receive: @escaping (UnsafeMutablePointer<UInt8>, Int, UInt32, UInt32) -> Void
+        receive: @escaping (UnsafeMutablePointer<UInt8>, Int, UInt32, UInt32) -> Void,
+        onStopped: ((Int32, String?) -> Void)? = nil
     ) throws {
-        let sink = ScrollFrameSink(receive: receive)
+        let sink = ScrollFrameSink(receive: receive, onStopped: onStopped)
         var error: UnsafeMutablePointer<CChar>?
         let context = Unmanaged.passUnretained(sink).toOpaque()
         guard let handle = etch_scroll_stream_start_window(
@@ -700,6 +708,20 @@ public final class NativeScrollStream {
                     .fromOpaque(context)
                     .takeUnretainedValue()
                 sink.receive(pixels, length, width, height)
+            },
+            { errorCode, message, context in
+                guard let context else { return }
+                let sink = Unmanaged<ScrollFrameSink>
+                    .fromOpaque(context)
+                    .takeUnretainedValue()
+                guard let onStopped = sink.onStopped else { return }
+                let description = message.map(String.init(cString:))
+                // Must dispatch asynchronously: native side invokes this callback
+                // under _callback_lock, so re-entering etch_scroll_stream_stop
+                // synchronously would deadlock.
+                DispatchQueue.main.async {
+                    onStopped(errorCode, description)
+                }
             },
             context,
             &error
