@@ -15,6 +15,7 @@ public enum HotKeyError: LocalizedError {
     }
 }
 
+@MainActor
 public final class HotKeyManager {
     public static let shared = HotKeyManager()
 
@@ -33,7 +34,7 @@ public final class HotKeyManager {
     private var registration: Registration?
     private var nextID: UInt32 = 1
     private var eventHandler: EventHandlerRef?
-    private static let signature: OSType = 0x45544348 // ETCH
+    nonisolated private static let signature: OSType = 0x45544348 // ETCH
 
     init(reserve: @escaping Reserve) {
         self.reserve = reserve
@@ -77,7 +78,7 @@ public final class HotKeyManager {
     }
 
     deinit {
-        unregister()
+        registration?.release()
         if let eventHandler {
             RemoveEventHandler(eventHandler)
         }
@@ -150,7 +151,7 @@ public final class HotKeyManager {
         current = nil
     }
 
-    public static func displayName(_ value: String) -> String {
+    nonisolated public static func displayName(_ value: String) -> String {
         value
             .replacingOccurrences(of: "Command", with: "⌘")
             .replacingOccurrences(of: "Shift", with: "⇧")
@@ -161,7 +162,7 @@ public final class HotKeyManager {
             .replacingOccurrences(of: "+", with: "")
     }
 
-    static func parse(_ source: String) throws -> (keyCode: UInt32, modifiers: UInt32) {
+    nonisolated static func parse(_ source: String) throws -> (keyCode: UInt32, modifiers: UInt32) {
         let parts = source
             .replacingOccurrences(of: "⌘", with: "Command+")
             .replacingOccurrences(of: "⇧", with: "Shift+")
@@ -195,7 +196,7 @@ public final class HotKeyManager {
         return (keyCode, modifiers)
     }
 
-    private static let keyCodes: [String: UInt32] = [
+    nonisolated private static let keyCodes: [String: UInt32] = [
         "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6,
         "x": 7, "c": 8, "v": 9, "b": 11, "q": 12, "w": 13, "e": 14,
         "r": 15, "y": 16, "t": 17, "1": 18, "2": 19, "3": 20, "4": 21,

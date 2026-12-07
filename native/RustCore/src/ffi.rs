@@ -36,6 +36,8 @@ struct CMallocGuard(*mut u8);
 impl Drop for CMallocGuard {
     fn drop(&mut self) {
         if !self.0.is_null() {
+            // SAFETY: `self.0` was allocated by C `malloc` and ownership was transferred
+            // to this guard across `etch_core_stitcher_push_owned`.
             unsafe { free(self.0.cast::<c_void>()) };
         }
     }
@@ -90,8 +92,9 @@ unsafe fn write_error(target: *mut *mut c_char, message: impl AsRef<str>) {
     if target.is_null() {
         return;
     }
-    let value = CString::new(message.as_ref())
-        .unwrap_or_else(|_| CString::new("Etch core error").expect("static string"));
+    let value = CString::new(message.as_ref()).unwrap_or_else(|_| c"Etch core error".to_owned());
+    // SAFETY: Caller guarantees `target` is either null (checked above) or a valid, aligned
+    // out-pointer that remains writable for the duration of the FFI call.
     unsafe { *target = value.into_raw() };
 }
 
@@ -99,6 +102,8 @@ unsafe fn input_json<'a>(data: *const u8, length: usize) -> Result<&'a [u8], App
     if data.is_null() || length == 0 {
         return Err(AppError::InvalidArg("JSON 输入为空".to_owned()));
     }
+    // SAFETY: Caller guarantees `data` is valid for reads of `length` contiguous bytes
+    // for the duration of this FFI call.
     Ok(unsafe { slice::from_raw_parts(data, length) })
 }
 
@@ -106,6 +111,7 @@ unsafe fn parse_uuid_arg(id: *const c_char, label: &str) -> Result<Uuid, AppErro
     if id.is_null() {
         return Err(AppError::InvalidArg(format!("{label} ID 为空")));
     }
+    // SAFETY: Caller guarantees non-null `id` points to a NUL-terminated C string.
     let text = unsafe { CStr::from_ptr(id) }
         .to_str()
         .map_err(|error| AppError::InvalidArg(error.to_string()))?;
@@ -113,10 +119,14 @@ unsafe fn parse_uuid_arg(id: *const c_char, label: &str) -> Result<Uuid, AppErro
 }
 
 unsafe fn document(handle: *mut NativeDocument) -> Result<&'static NativeDocument, AppError> {
+    // SAFETY: Caller guarantees non-null `handle` was created by `etch_core_document_create`
+    // and has not yet been freed by `etch_core_document_free`.
     unsafe { handle.as_ref() }.ok_or_else(|| AppError::InvalidArg("文档句柄为空".to_owned()))
 }
 
 unsafe fn stitcher(handle: *mut NativeStitcher) -> Result<&'static NativeStitcher, AppError> {
+    // SAFETY: Caller guarantees non-null `handle` was created by `etch_core_stitcher_create`
+    // and has not yet been freed by `etch_core_stitcher_free`.
     unsafe { handle.as_ref() }.ok_or_else(|| AppError::InvalidArg("拼接器句柄为空".to_owned()))
 }
 
@@ -141,6 +151,8 @@ unsafe fn decode_rgba_frame(
     if length != expected {
         return Err(AppError::InvalidArg(format!("{label}像素长度无效")));
     }
+    // SAFETY: `rgba` is non-null and `length == expected` was validated without overflow;
+    // caller guarantees the input buffer is readable for `length` bytes.
     let bytes = unsafe { slice::from_raw_parts(rgba, length) }.to_vec();
     RgbaImage::from_raw(width, height, bytes)
         .ok_or_else(|| AppError::InvalidArg(format!("{label}像素布局无效")))
@@ -215,13 +227,14 @@ unsafe fn write_stitcher_output(
 #[no_mangle]
 pub extern "C" fn etch_core_version() -> *mut c_char {
     CString::new(env!("CARGO_PKG_VERSION"))
-        .expect("package version")
+        .unwrap_or_else(|_| c"0.0.0".to_owned())
         .into_raw()
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn etch_core_string_free(value: *mut c_char) {
     if !value.is_null() {
+        // SAFETY: Caller transfers ownership of a string previously returned by this crate.
         drop(unsafe { CString::from_raw(value) });
     }
 }
@@ -246,6 +259,7 @@ pub unsafe extern "C" fn etch_core_document_create(
 #[no_mangle]
 pub unsafe extern "C" fn etch_core_document_free(handle: *mut NativeDocument) {
     if !handle.is_null() {
+        // SAFETY: Caller transfers exclusive ownership of a handle from `etch_core_document_create`.
         drop(unsafe { Box::from_raw(handle) });
     }
 }
@@ -263,7 +277,7 @@ pub unsafe extern "C" fn etch_core_document_json(
     }));
     match result {
         Ok(Ok(json)) => CString::new(json)
-            .unwrap_or_else(|_| CString::new("{}").expect("static JSON"))
+            .unwrap_or_else(|_| c"{}".to_owned())
             .into_raw(),
         Ok(Err(core_error)) => {
             unsafe { write_error(error, error_message(&core_error)) };
@@ -614,6 +628,7 @@ pub unsafe extern "C" fn etch_core_stitcher_last_match(
 #[no_mangle]
 pub unsafe extern "C" fn etch_core_stitcher_free(handle: *mut NativeStitcher) {
     if !handle.is_null() {
+        // SAFETY: Caller transfers exclusive ownership of a handle from `etch_core_stitcher_create`.
         drop(unsafe { Box::from_raw(handle) });
     }
 }
@@ -623,8 +638,11 @@ pub unsafe extern "C" fn etch_core_buffer_free(buffer: *mut EtchNativeBuffer) {
     if buffer.is_null() {
         return;
     }
+    // SAFETY: Caller guarantees non-null `buffer` is valid and exclusively accessible.
     let value = unsafe { &mut *buffer };
     if !value.data.is_null() && value.length > 0 {
+        // SAFETY: `value.data` and `value.length` originated from `EtchNativeBuffer::from_image`
+        // via `into_boxed_slice()` where length == capacity.
         drop(unsafe { Vec::from_raw_parts(value.data, value.length, value.length) });
     }
     *value = EtchNativeBuffer::empty();

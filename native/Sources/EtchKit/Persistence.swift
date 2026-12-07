@@ -10,14 +10,18 @@ public struct EtchPaths: Sendable {
     public let history: URL
 
     public init(fileManager: FileManager = .default) {
-        let support = fileManager.urls(
+        let supportBase = fileManager.urls(
             for: .applicationSupportDirectory,
             in: .userDomainMask
-        ).first!.appendingPathComponent("com.etch.screenshot", isDirectory: true)
-        let cache = fileManager.urls(
+        ).first ?? fileManager.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support", isDirectory: true)
+        let cacheBase = fileManager.urls(
             for: .cachesDirectory,
             in: .userDomainMask
-        ).first!.appendingPathComponent("com.etch.screenshot", isDirectory: true)
+        ).first ?? fileManager.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Caches", isDirectory: true)
+        let support = supportBase.appendingPathComponent("com.etch.screenshot", isDirectory: true)
+        let cache = cacheBase.appendingPathComponent("com.etch.screenshot", isDirectory: true)
         self.applicationSupport = support
         self.cache = cache
         self.settings = support.appendingPathComponent("settings.json")
