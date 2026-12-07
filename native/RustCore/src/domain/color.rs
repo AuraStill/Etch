@@ -18,6 +18,9 @@ impl Color {
 
     pub fn from_hex(value: &str) -> Result<Self, AppError> {
         let raw = value.trim().trim_start_matches('#');
+        if !raw.is_ascii() {
+            return Err(AppError::InvalidArg(format!("无效颜色 {value}")));
+        }
         let expanded = match raw.len() {
             3 | 4 => raw.chars().flat_map(|c| [c, c]).collect::<String>(),
             6 | 8 => raw.to_owned(),
@@ -29,8 +32,10 @@ impl Color {
         };
 
         let parse = |start: usize| {
-            u8::from_str_radix(&expanded[start..start + 2], 16)
-                .map_err(|_| AppError::InvalidArg(format!("无效颜色 {value}")))
+            expanded
+                .get(start..start + 2)
+                .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+                .ok_or_else(|| AppError::InvalidArg(format!("无效颜色 {value}")))
         };
         Ok(Self {
             r: parse(0)?,
@@ -94,5 +99,12 @@ mod tests {
     fn rejects_duplicate_presets() {
         let color = Color::new(1, 2, 3, 255);
         assert!(validate_presets(&[color, color]).is_err());
+    }
+
+    #[test]
+    fn rejects_multibyte_utf8_without_panicking() {
+        assert!(Color::from_hex("中").is_err());
+        assert!(Color::from_hex("中文").is_err());
+        assert!(Color::from_hex("#🎉").is_err());
     }
 }

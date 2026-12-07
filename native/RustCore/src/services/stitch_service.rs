@@ -159,10 +159,7 @@ impl DownwardStitcher {
         if !self.reserve_appended_rows(rows) {
             return None;
         }
-        let verified = self
-            .tentative
-            .take()
-            .expect("pending frame was checked above");
+        let verified = self.tentative.take()?;
         self.append_step(verified.frame, verified.step)
             .then_some(step)
     }
@@ -183,26 +180,37 @@ impl DownwardStitcher {
             return false;
         }
         let row_bytes = self.width as usize * 4;
+        let source_start = rows.start as usize * row_bytes;
+        let source_end = rows.end as usize * row_bytes;
+        let Some(new_rows_slice) = frame.as_raw().get(source_start..source_end) else {
+            return false;
+        };
         if self.fixed_footer.is_none() && step.bottom_trim > 0 {
-            let footer_start = rows.end as usize * row_bytes;
-            let rgba = self.previous.as_raw()[footer_start..].to_vec();
+            let Some(footer_slice) = self.previous.as_raw().get(source_end..) else {
+                return false;
+            };
+            let rgba = footer_slice.to_vec();
             if self.previous_is_output_tail {
+                let Some(truncated_len) = self.output.len().checked_sub(rgba.len()) else {
+                    return false;
+                };
                 // A footer may appear after several successful appends.
-                self.output.truncate(self.output.len() - rgba.len());
+                self.output.truncate(truncated_len);
             }
             self.fixed_footer = Some(FixedFooter {
                 rows: bottom_trim,
                 rgba,
             });
         }
-        let source_start = rows.start as usize * row_bytes;
-        let source_end = rows.end as usize * row_bytes;
-        self.output
-            .extend_from_slice(&frame.as_raw()[source_start..source_end]);
+        self.output.extend_from_slice(new_rows_slice);
         // Preserve the bottom of the latest accepted viewport. A sticky footer
         // may change while scrolling, and a flat page margin can resemble one.
         if let Some(footer) = self.fixed_footer.as_mut() {
-            footer.rgba.copy_from_slice(&frame.as_raw()[source_end..]);
+            if let Some(tail) = frame.as_raw().get(source_end..) {
+                if tail.len() == footer.rgba.len() {
+                    footer.rgba.copy_from_slice(tail);
+                }
+            }
         }
         self.previous = frame;
         self.previous_is_output_tail = true;
@@ -392,14 +400,19 @@ impl DownwardStitcher {
             .fixed_footer
             .as_ref()
             .map_or(&[][..], |footer| footer.rgba.as_slice());
-        let read_pixel = |x: usize, y: usize| -> &[u8] {
-            let offset = y * row_bytes + x * 4;
-            if offset < self.output.len() {
-                &self.output[offset..offset + 4]
+        let read_pixel = |x: usize, y: usize| -> [u8; 4] {
+            let offset = y
+                .saturating_mul(row_bytes)
+                .saturating_add(x.saturating_mul(4));
+            let slice = if offset < self.output.len() {
+                self.output.get(offset..offset + 4)
             } else {
-                let offset = offset - self.output.len();
-                &footer[offset..offset + 4]
-            }
+                let footer_offset = offset - self.output.len();
+                footer.get(footer_offset..footer_offset + 4)
+            };
+            slice
+                .and_then(|bytes| bytes.try_into().ok())
+                .unwrap_or([0, 0, 0, 255])
         };
         // Sample the stitched rows directly, keeping preview cost proportional
         // to the preview dimensions regardless of the accumulated image size.
@@ -726,14 +739,50 @@ fn find_scroll_step(
     } else {
         vec![0]
     };
-    let mut candidates = Vec::new();
+    let candidates = collect_scroll_candidates(
+        previous,
+        next,
+        preferred_delta,
+        minimum_overlap,
+        &top_candidates,
+        &bottom_candidates,
+    );
+    let strict = select_best_patch_candidate(previous, next, candidates, verifier.as_ref())
+        .filter(|step| step.delta >= MIN_MEANINGFUL_DELTA && step.score >= MIN_MATCH_SCORE);
+    let best = strict
+        .or_else(|| {
+            find_scroll_step_relaxed_with_chrome(
+                previous,
+                next,
+                preferred_delta,
+                verifier.as_ref(),
+                detected_top,
+                detected_bottom,
+            )
+        })
+        .or_else(|| {
+            find_expected_low_overlap_step(previous, next, preferred_delta, verifier.as_ref())
+        })?;
+    let refined = refine_scroll_step(previous, next, best, minimum_overlap, verifier.as_ref());
+    overlap_agrees(previous, next, refined).then_some(refined)
+}
 
-    for &top_trim in &top_candidates {
+fn collect_scroll_candidates(
+    previous: &RgbaImage,
+    next: &RgbaImage,
+    preferred_delta: Option<u32>,
+    minimum_overlap: u32,
+    top_candidates: &[u32],
+    bottom_candidates: &[u32],
+) -> Vec<MatchCandidate> {
+    let height = previous.height();
+    let mut candidates = Vec::new();
+    for &top_trim in top_candidates {
         let fixed_header_score = fixed_region_score(previous, next, 0, top_trim);
         if top_trim > 0 && fixed_header_score < 0.58 {
             continue;
         }
-        for &bottom_trim in &bottom_candidates {
+        for &bottom_trim in bottom_candidates {
             let max_delta = height.saturating_sub(top_trim + bottom_trim + minimum_overlap);
             if max_delta == 0 {
                 continue;
@@ -743,39 +792,14 @@ fn find_scroll_step(
             if bottom_trim > 0 && fixed_footer_score < 0.78 {
                 continue;
             }
+            let fixed_score = fixed_header_score.min(fixed_footer_score);
+            // Prefer the smallest fixed chrome region when content evidence
+            // is otherwise equivalent, but let real non-empty chrome win.
+            let chrome_penalty = (top_trim + bottom_trim) as f32 / height.max(1) as f32 * 0.04;
             let delta_step = if max_delta >= 256 { 4 } else { 1 };
             for delta in (0..=max_delta).step_by(delta_step) {
-                let available = height - top_trim - bottom_trim - delta;
-                let rows = ROW_SAMPLES.min(available);
-                let mut content_score = 0.0;
-                let mut weighted_content_score = 0.0;
-                let mut content_weight = 0.0;
-                let mut activity_total = 0.0;
-                let mut structural_penalty = 0.0;
-                for sample in 0..rows {
-                    let offset =
-                        (sample * available.saturating_sub(1)) / rows.saturating_sub(1).max(1);
-                    let y_prev = top_trim + delta + offset;
-                    let y_next = top_trim + offset;
-                    let comparison = row_comparison(previous, y_prev, next, y_next);
-                    content_score += comparison.score;
-                    let weight = 0.08 + comparison.activity;
-                    weighted_content_score += comparison.score * weight;
-                    content_weight += weight;
-                    activity_total += comparison.activity;
-                    if comparison.activity >= 0.08 && comparison.score < 0.92 {
-                        structural_penalty += 0.92 - comparison.score;
-                    }
-                }
-                content_score /= rows.max(1) as f32;
-                if activity_total / rows.max(1) as f32 >= 0.03 {
-                    content_score = weighted_content_score / content_weight.max(f32::EPSILON);
-                }
-                content_score -= structural_penalty / rows.max(1) as f32 * 0.35;
-                let fixed_score = fixed_header_score.min(fixed_footer_score);
-                // Prefer the smallest fixed chrome region when content evidence
-                // is otherwise equivalent, but let real non-empty chrome win.
-                let chrome_penalty = (top_trim + bottom_trim) as f32 / height.max(1) as f32 * 0.04;
+                let content_score =
+                    score_candidate_rows(previous, next, top_trim, bottom_trim, delta);
                 let continuity_bonus = preferred_delta.map_or(0.0, |preferred| {
                     let distance = preferred.abs_diff(delta);
                     let window = (height / 8).max(24);
@@ -803,6 +827,50 @@ fn find_scroll_step(
     // validate the strongest candidates rather than every row offset.
     candidates.sort_by(|left, right| right.preliminary_score.total_cmp(&left.preliminary_score));
     candidates.truncate(MAX_PATCH_CANDIDATES);
+    candidates
+}
+
+fn score_candidate_rows(
+    previous: &RgbaImage,
+    next: &RgbaImage,
+    top_trim: u32,
+    bottom_trim: u32,
+    delta: u32,
+) -> f32 {
+    let available = previous.height() - top_trim - bottom_trim - delta;
+    let rows = ROW_SAMPLES.min(available);
+    let mut content_score = 0.0;
+    let mut weighted_content_score = 0.0;
+    let mut content_weight = 0.0;
+    let mut activity_total = 0.0;
+    let mut structural_penalty = 0.0;
+    for sample in 0..rows {
+        let offset = (sample * available.saturating_sub(1)) / rows.saturating_sub(1).max(1);
+        let y_prev = top_trim + delta + offset;
+        let y_next = top_trim + offset;
+        let comparison = row_comparison(previous, y_prev, next, y_next);
+        content_score += comparison.score;
+        let weight = 0.08 + comparison.activity;
+        weighted_content_score += comparison.score * weight;
+        content_weight += weight;
+        activity_total += comparison.activity;
+        if comparison.activity >= 0.08 && comparison.score < 0.92 {
+            structural_penalty += 0.92 - comparison.score;
+        }
+    }
+    content_score /= rows.max(1) as f32;
+    if activity_total / rows.max(1) as f32 >= 0.03 {
+        content_score = weighted_content_score / content_weight.max(f32::EPSILON);
+    }
+    content_score - structural_penalty / rows.max(1) as f32 * 0.35
+}
+
+fn select_best_patch_candidate(
+    previous: &RgbaImage,
+    next: &RgbaImage,
+    candidates: Vec<MatchCandidate>,
+    verifier: Option<&OffsetVerificationPlan>,
+) -> Option<ScrollStep> {
     let mut best: Option<ScrollStep> = None;
     for candidate in candidates {
         let patch_score = patch_match_score(
@@ -816,7 +884,6 @@ fn find_scroll_step(
             continue;
         }
         let verdict = verifier
-            .as_ref()
             .map(|value| value.verdict(candidate.delta, candidate.top_trim, candidate.bottom_trim))
             .unwrap_or(OffsetVerdict::NoEvidence);
         if verdict == OffsetVerdict::Rejected {
@@ -841,32 +908,26 @@ fn find_scroll_step(
             });
         }
     }
-    let strict =
-        best.filter(|step| step.delta >= MIN_MEANINGFUL_DELTA && step.score >= MIN_MATCH_SCORE);
-    let mut best = strict
-        .or_else(|| {
-            find_scroll_step_relaxed_with_chrome(
-                previous,
-                next,
-                preferred_delta,
-                verifier.as_ref(),
-                detected_top,
-                detected_bottom,
-            )
-        })
-        .or_else(|| {
-            find_expected_low_overlap_step(previous, next, preferred_delta, verifier.as_ref())
-        })?;
+    best
+}
+
+fn refine_scroll_step(
+    previous: &RgbaImage,
+    next: &RgbaImage,
+    mut best: ScrollStep,
+    minimum_overlap: u32,
+    verifier: Option<&OffsetVerificationPlan>,
+) -> ScrollStep {
+    let height = previous.height();
+    let max_delta = height.saturating_sub(best.top_trim + best.bottom_trim + minimum_overlap);
     let mut refined_delta = best.delta;
     let mut refined_score =
         direct_patch_score(previous, next, best.top_trim, best.bottom_trim, best.delta);
     for delta in best.delta.saturating_sub(3)..=best.delta.saturating_add(3) {
-        let max_delta = height.saturating_sub(best.top_trim + best.bottom_trim + minimum_overlap);
         if delta < MIN_MEANINGFUL_DELTA || delta > max_delta {
             continue;
         }
         let verdict = verifier
-            .as_ref()
             .map(|value| value.verdict(delta, best.top_trim, best.bottom_trim))
             .unwrap_or(OffsetVerdict::NoEvidence);
         if verdict == OffsetVerdict::Rejected {
@@ -880,7 +941,7 @@ fn find_scroll_step(
     }
     best.delta = refined_delta;
     best.score = best.score.max(refined_score);
-    overlap_agrees(previous, next, best).then_some(best)
+    best
 }
 
 /// A fast wheel or keyboard page can settle before the frame scheduler gets

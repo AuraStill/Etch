@@ -131,8 +131,11 @@ public final class RustDocument {
     ) throws {
         guard let handle else { throw RustCoreError.invalidHandle }
         var error: UnsafeMutablePointer<CChar>?
-        let status = data.withUnsafeBytes { raw in
-            body(raw.bindMemory(to: UInt8.self).baseAddress!, raw.count, &error)
+        let status = try data.withUnsafeBytes { raw -> Int32 in
+            guard let baseAddress = raw.bindMemory(to: UInt8.self).baseAddress, !raw.isEmpty else {
+                throw RustCoreError.failure("JSON 输入为空")
+            }
+            return body(baseAddress, raw.count, &error)
         }
         _ = handle
         try requireSuccess(status, error: &error)
@@ -343,7 +346,13 @@ public final class RustStitcher {
     }
 
     public static func makeImage(data: Data, width: UInt32, height: UInt32) -> EtchImage? {
-        guard width > 0, height > 0, data.count == Int(width) * Int(height) * 4 else {
+        guard width > 0, height > 0 else {
+            return nil
+        }
+        let (pixelCount, pixelOverflow) = Int(width).multipliedReportingOverflow(by: Int(height))
+        let (expectedBytes, byteOverflow) = pixelCount.multipliedReportingOverflow(by: 4)
+        let (bytesPerRow, rowOverflow) = Int(width).multipliedReportingOverflow(by: 4)
+        guard !pixelOverflow, !byteOverflow, !rowOverflow, data.count == expectedBytes else {
             return nil
         }
         guard let provider = CGDataProvider(data: data as CFData) else { return nil }
@@ -352,7 +361,7 @@ public final class RustStitcher {
             height: Int(height),
             bitsPerComponent: 8,
             bitsPerPixel: 32,
-            bytesPerRow: Int(width) * 4,
+            bytesPerRow: bytesPerRow,
             space: CGColorSpace.etchDeviceRGB,
             bitmapInfo: CGBitmapInfo.etchRGBA,
             provider: provider,

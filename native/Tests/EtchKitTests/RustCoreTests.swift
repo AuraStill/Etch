@@ -717,6 +717,12 @@ final class RustCoreTests: XCTestCase {
         XCTAssertLessThan(bottomMirror, 80)
     }
 
+    func testMakeImageAndResizeRejectOverflowingDimensions() {
+        XCTAssertNil(RustStitcher.makeImage(data: Data(repeating: 0, count: 4), width: UInt32.max, height: UInt32.max))
+        let small = makeImage(width: 4, height: 4, color: .black)
+        XCTAssertNil(NativeImage.resized(small, width: UInt32.max, height: UInt32.max))
+    }
+
     private func makeImage(width: UInt32, height: UInt32, color: EtchColor) -> EtchImage {
         var data = Data()
         for _ in 0..<(width * height) {

@@ -18,7 +18,7 @@ build_root="$project_dir/native/.build"
 cd "$project_dir"
 cargo fmt --manifest-path native/RustCore/Cargo.toml -- --check
 cargo test --manifest-path native/RustCore/Cargo.toml
-cargo clippy --manifest-path native/RustCore/Cargo.toml --all-targets -- -D warnings
+cargo clippy --manifest-path native/RustCore/Cargo.toml --all-targets --all-features -- -D warnings -W clippy::perf -W clippy::cognitive_complexity
 # Swift links the release static library directly. Build it after Rust tests so
 # bridge tests cannot accidentally exercise a stale pre-change library.
 cargo build --manifest-path native/RustCore/Cargo.toml --release

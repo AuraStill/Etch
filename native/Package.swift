@@ -29,6 +29,8 @@ let package = Package(
                     "-fobjc-arc",
                     "-fblocks",
                     "-mmacosx-version-min=13.0",
+                    "-Wall",
+                    "-Wextra",
                     "-Wno-deprecated-declarations",
                     "-Werror=unguarded-availability-new",
                 ])

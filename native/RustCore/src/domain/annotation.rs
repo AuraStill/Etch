@@ -306,7 +306,7 @@ impl AnnotationDocument {
         let Some(index) = steps.iter().position(|step| step.common.id == selected_id) else {
             return Err(AppError::InvalidArg("所选步骤不存在".to_owned()));
         };
-        if steps.len() == 1 && steps[0].order == 1 {
+        if steps.len() == 1 && steps.first().is_some_and(|first| first.order == 1) {
             return Ok(false);
         }
         let target = (index + 1) % steps.len();
