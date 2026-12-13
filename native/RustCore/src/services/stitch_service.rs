@@ -1583,6 +1583,23 @@ mod tests {
     }
 
     #[test]
+    fn contrast_matches_scroll_in_both_directions_after_color_rounding() {
+        // No pixel colors match across captures. Only the shape of the
+        // dark region survives, with a changing scrollbar in the gutter.
+        let frame = |offset: u32, rounding: u8| {
+            RgbaImage::from_fn(127, 80, |x, y| {
+                let dark = x < 8 + y + offset || (x >= 125 && rounding == 0);
+                let value = if dark { 24 } else { 230 } + rounding;
+                Rgba([value, value, value, 255])
+            })
+        };
+        let first = frame(0, 0);
+        let second = frame(17, 1);
+        assert_eq!(scanline_translation(&first, &second), Some(17));
+        assert_eq!(scanline_translation(&second, &first), Some(-17));
+    }
+
+    #[test]
     fn moving_scrollbar_and_rerasterized_cards_resist_wrong_wheel_estimates() {
         let frame = |offset: u32, phase: u8| {
             RgbaImage::from_fn(640, 400, |x, y| {

@@ -121,17 +121,12 @@ fn contrast_strips(frame: &RgbaImage) -> Vec<u64> {
         .as_raw()
         .chunks_exact(stride)
         .map(|row| {
+            let content = row.get(inset..stride - inset).unwrap_or(row);
+            let (pixels, _) = content.as_chunks::<4>();
             let mut hash = 0xcbf29ce484222325_u64;
-            for (i, pixel) in row
-                .get(inset..stride - inset)
-                .unwrap_or(row)
-                .chunks_exact(4)
-                .enumerate()
-            {
-                if let [r, g, b, _] = pixel {
-                    if u16::from(*r) + u16::from(*g) * 2 + u16::from(*b) < 512 {
-                        hash = (hash ^ i as u64).wrapping_mul(0x100000001b3);
-                    }
+            for (i, &[r, g, b, _]) in pixels.iter().enumerate() {
+                if u16::from(r) + u16::from(g) * 2 + u16::from(b) < 512 {
+                    hash = (hash ^ i as u64).wrapping_mul(0x100000001b3);
                 }
             }
             hash
