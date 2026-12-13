@@ -48,6 +48,39 @@ final class PersistenceTests: XCTestCase {
         XCTAssertEqual(restored.hotkey, Settings().hotkey)
     }
 
+    func testHistoryNeverRemovesUnrelatedFilesFromAnInvalidIndex() throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let directory = root.appendingPathComponent("history")
+        try files.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: root) }
+        let unrelated = root.appendingPathComponent("keep.txt")
+        try Data("preserve".utf8).write(to: unrelated)
+        let id = UUID()
+        let invalid = HistoryEntry(id: id, imagePath: unrelated.path, thumbPath: unrelated.path,
+                                   createdAt: 100, width: 12, height: 20)
+        try JSONEncoder().encode(["entries": [invalid]]).write(to: directory.appendingPathComponent("index.json"))
+        let store = HistoryStore(directory: directory)
+        XCTAssertTrue(store.list().isEmpty)
+        try store.remove(id: id)
+        XCTAssertTrue(files.fileExists(atPath: unrelated.path))
+    }
+
+    func testMissingThumbnailFallsBackToBoundedOriginal() throws {
+        let files = FileManager.default
+        let directory = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? files.removeItem(at: directory) }
+        let store = HistoryStore(directory: directory)
+        let image = try XCTUnwrap(RustStitcher.makeImage(
+            data: Data(repeating: 255, count: 32 * 800 * 4), width: 32, height: 800
+        ))
+        let entry = try store.add(image)
+        try files.removeItem(atPath: entry.thumbPath)
+        let thumb = try XCTUnwrap(HistoryStore.thumbnailCGImage(at: entry.thumbPath))
+        XCTAssertLessThanOrEqual(thumb.height, 360)
+        XCTAssertGreaterThan(thumb.width, 0)
+    }
+
     func testHistoryKeepsThreeAndRemovesOldFiles() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)

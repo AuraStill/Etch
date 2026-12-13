@@ -273,6 +273,21 @@ public struct HistoryEntry: Codable, Identifiable, Equatable, Sendable {
     public let height: UInt32
 }
 
+/// Shared by capture, image conversion, and export before allocating RGBA storage.
+struct RGBALayout {
+    let rowBytes: Int
+    let byteCount: Int
+
+    init?(width: Int, height: Int) {
+        guard width > 0, height > 0 else { return nil }
+        let (row, rowOverflow) = width.multipliedReportingOverflow(by: 4)
+        let (count, sizeOverflow) = row.multipliedReportingOverflow(by: height)
+        guard !rowOverflow, !sizeOverflow else { return nil }
+        rowBytes = row
+        byteCount = count
+    }
+}
+
 public struct EtchImage: @unchecked Sendable {
     public let cgImage: CGImage
     public let rgba: Data
@@ -309,6 +324,8 @@ public struct CaptureRect: Codable, Equatable, Sendable {
     public var w: CGFloat
     public var h: CGFloat
 
-    public var isValid: Bool { w >= 6 && h >= 6 }
+    public var isValid: Bool {
+        x.isFinite && y.isFinite && w >= 6 && h >= 6 && (x + w).isFinite && (y + h).isFinite
+    }
     public var cgRect: CGRect { CGRect(x: x, y: y, width: w, height: h) }
 }

@@ -77,12 +77,21 @@ public final class HotKeyManager {
         )
     }
 
+    #if compiler(>=6.2)
+    isolated deinit {
+        registration?.release()
+        if let eventHandler {
+            RemoveEventHandler(eventHandler)
+        }
+    }
+    #else
     deinit {
         registration?.release()
         if let eventHandler {
             RemoveEventHandler(eventHandler)
         }
     }
+    #endif
 
     public func register(_ value: String) throws {
         try register(value, committing: {})
@@ -152,14 +161,12 @@ public final class HotKeyManager {
     }
 
     nonisolated public static func displayName(_ value: String) -> String {
-        value
-            .replacingOccurrences(of: "Command", with: "⌘")
-            .replacingOccurrences(of: "Shift", with: "⇧")
-            .replacingOccurrences(of: "Control", with: "⌃")
-            .replacingOccurrences(of: "Alt", with: "⌥")
-            .replacingOccurrences(of: "Option", with: "⌥")
-            .replacingOccurrences(of: "Space", with: "空格")
-            .replacingOccurrences(of: "+", with: "")
+        guard let shortcut = try? parse(value),
+              let key = keyCodes.first(where: { $0.value == shortcut.keyCode })?.key else { return value }
+        let symbols = [(controlKey, "⌃"), (optionKey, "⌥"), (shiftKey, "⇧"), (cmdKey, "⌘")]
+        let prefix = symbols.compactMap { shortcut.modifiers & UInt32($0.0) != 0 ? $0.1 : nil }.joined()
+        let names = ["space": "空格", "return": "↩", "tab": "⇥", "delete": "⌫"]
+        return prefix + (names[key] ?? key.uppercased())
     }
 
     nonisolated static func parse(_ source: String) throws -> (keyCode: UInt32, modifiers: UInt32) {

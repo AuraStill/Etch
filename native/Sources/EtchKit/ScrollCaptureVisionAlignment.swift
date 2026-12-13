@@ -23,13 +23,11 @@ enum ScrollCaptureVisionAlignment {
         let height = previous.height
         let width = previous.width
         let bandHeight = max(96, Int(Double(height) * 0.48))
-        let starts = [
-            max(0, Int(Double(height) * 0.04)),
-            max(0, (height - bandHeight) / 2),
-            max(0, height - bandHeight - Int(Double(height) * 0.04)),
-        ]
+        let margin = min((height - bandHeight) / 4, Int(Double(height) * 0.04))
+        let starts = Set([margin, (height - bandHeight) / 2, height - bandHeight - margin])
+        guard starts.count >= 2 else { return nil }
         var estimates: [Int] = []
-        for start in starts {
+        for start in starts.sorted() {
             guard let previousBand = previous.cropping(
                 to: CGRect(x: 0, y: start, width: width, height: bandHeight)
             ),
@@ -106,8 +104,7 @@ enum ScrollCaptureVisionAlignment {
         guard horizontal <= max(8, CGFloat(previous.width) * 0.025) else {
             return nil
         }
-        let delta = Int(vertical.rounded())
-        guard delta <= fullHeight - 16 else { return nil }
-        return delta
+        guard vertical.rounded() <= CGFloat(fullHeight - 16) else { return nil }
+        return Int(vertical.rounded())
     }
 }

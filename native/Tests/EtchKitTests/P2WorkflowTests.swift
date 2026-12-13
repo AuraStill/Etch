@@ -3,7 +3,7 @@ import XCTest
 @testable import EtchKit
 
 @MainActor
-final class P2WorkflowTests: XCTestCase {
+final class P2WorkflowTests: AppKitTestCase {
     func testScrollControlsUseFreeSpaceAndAvoidTheSelectionCenter() {
         let screen = CGRect(x: 0, y: 0, width: 1_200, height: 800)
         let wideSelection = CGRect(x: 20, y: 30, width: 1_160, height: 390)
@@ -276,6 +276,35 @@ final class P2WorkflowTests: XCTestCase {
         let close = try XCTUnwrap(controller.window?.standardWindowButton(.closeButton))
         close.performClick(nil)
         XCTAssertEqual(closed, 1)
+    }
+
+    func testSaveDoesNotCloseAnEditorWithNewerChanges() throws {
+        let (controller, history, directory) = try makeEditor()
+        defer { controller.close(); try? FileManager.default.removeItem(at: directory) }
+        let window = try XCTUnwrap(controller.window)
+        let canvas = try XCTUnwrap(subviews(window.contentView).compactMap { $0 as? EditorCanvasView }.first)
+        let save = try button(in: controller, label: "保存")
+        _ = NSApp.sendAction(try XCTUnwrap(save.action), to: save.target, from: save)
+        // While the background save owns its snapshot, add a new rectangle
+        // before the main actor receives the completion.
+        canvas.updateTool(.rect)
+        let layout = ImageLayout(imageWidth: canvas.image.width, imageHeight: canvas.image.height, in: canvas.bounds)
+        func event(_ type: NSEvent.EventType, at point: CGPoint) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(
+                with: type, location: canvas.convert(layout.point(point), to: nil),
+                modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                eventNumber: 1, clickCount: 1, pressure: 1
+            ))
+        }
+        canvas.mouseDown(with: try event(.leftMouseDown, at: CGPoint(x: 8, y: 10)))
+        canvas.mouseDragged(with: try event(.leftMouseDragged, at: CGPoint(x: 60, y: 48)))
+        canvas.mouseUp(with: try event(.leftMouseUp, at: CGPoint(x: 60, y: 48)))
+        XCTAssertEqual(canvas.document.items.count, 1)
+        waitUntil { history.list().count == 1 }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.55))
+        XCTAssertTrue(window.isVisible)
+        XCTAssertTrue(save.isEnabled)
+        XCTAssertTrue(canvas.isDescendant(of: try XCTUnwrap(window.contentView)))
     }
 
     func testOCRWaitsForAnExplicitCopyClick() throws {

@@ -14,11 +14,11 @@
 ## 核心特性
 
 - **极速框选截图**：交互覆盖层即时响应，支持 8 方向精准拖柄、方向键微调（`1pt` / `⇧ 10pt`）、双击或回车确认。
-- **智能滚动长截图**：基于 60 FPS `ScreenCaptureKit` 帧流 + Rust 零堆分配增量拼接引擎 + Vision 恢复对齐，支持自动滚动、固定顶栏/底栏剔除、128 MiB 内存预算保护与多屏智能避让 HUD。
+- **智能滚动长截图**：基于 60 FPS `ScreenCaptureKit` 帧流 + Rust 增量拼接引擎 + Vision 恢复对齐，支持自动滚动、固定顶栏/底栏剔除、128 MiB 内存预算保护与多屏智能避让 HUD。
 - **原生标注与人体工学文字编辑**：
   - 10 种工具：`选择 (V)`、`矩形 (R)`、`箭头 (A)`、`画笔 (P)`、`荧光笔 (B)`、`文字 (T)`、`备注 (N)`、`步骤 (S)`、`马赛克 (M)`、`聚光 (H)`。
   - 备注/文字编辑支持**实时悬浮格式条**（`A− / 字号 / A+ / 完成`，不抢占输入焦点）、`⌘±` 实时调字号、多行自动增高、中文输入法安全 `Esc` 保护与连续创建。
-  - 居中悬浮毛玻璃底栏，内置样式检视器（一键色板 + HSB / 不透明度 / 字号线宽精细调节）与分块高清缩放预览。
+  - 工具栏随窗口宽度调整，窄窗也能直接复制、保存、钉图和切换颜色。样式检视器支持自定义色板、HSB、不透明度和字号线宽调节。
 - **全功能输出与本地离线能力**：
   - 一键复制（ImageIO 无损 PNG + TIFF 双格式）、原子流式保存 PNG、悬浮钉图（支持长图分块缩放与拖拽）。
   - 独立子进程 `EtchOCRHelper` 内存映射调用 Apple Vision，空闲 **0 MB** OCR 内存，完全离线。
@@ -32,7 +32,7 @@
 flowchart TB
     subgraph UI["Swift / AppKit + SwiftUI 交互层 (EtchKit)"]
         App["AppController<br/>菜单栏 / 快捷键 / 窗口编排"]
-        Home["HomeView & SettingsView<br/>按需加载 SwiftUI 透底毛玻璃"]
+        Home["HomeView & SettingsView<br/>按需加载 SwiftUI 页面"]
         Coord["CaptureCoordinator<br/>普通截图与选区编排"]
         Scroll["ScrollCaptureSession<br/>60 FPS 帧缓冲 / 自动滚动 / Vision 恢复"]
         HUD["ScrollHUDController & DelayedCaptureController<br/>悬浮毛玻璃进度与倒计时"]
@@ -94,11 +94,16 @@ flowchart TB
 
 ---
 
+当长截图预览分成两栏时，左侧全览框标出右侧放大的末尾区域。若滚动过快导致丢失重叠，请向上滚回已拼接的末尾，再慢慢向下滚动。无法恢复时，完成操作会保留已确认连续的部分并提示可能缺失。
+
+在设置中点按色块可将它设为首选色，右键可移除。也可以在下方直接输入 1 到 18 个六位十六进制色值，用逗号分隔。保存后，新打开的编辑器会使用这套色板。
+
 ## 常用快捷键
 
 | 场景 | 快捷键 | 说明 |
 | --- | --- | --- |
 | 全局 | `⌥ 空格` | 唤起框选截图（可在设置中自定义） |
+| 首页 | `Return` / `⌘,` | 框选截图 / 打开设置 |
 | 选区覆盖层 | `方向键` / `⇧ + 方向键` | 移动选区 `1pt` / `10pt` |
 | 选区覆盖层 | `Return` / `Esc` | 确认截图 / 退出截图 |
 | 标注编辑器 | `V / R / A / P / B / T / N / S / M / H` | 快速切换 10 种标注工具 |
@@ -123,6 +128,10 @@ flowchart TB
 ```bash
 # 运行完整严格测试（Rust fmt + clippy -D warnings + cargo test + Swift -warnings-as-errors）
 ./scripts/test-native.sh
+
+# 浏览器逐像素回放及实际屏幕采集，环境要求见 docs/SCROLL-STITCHING.md
+./scripts/test-scroll-browser.sh --stress
+./scripts/test-scroll-live.sh
 
 # 构建并本地签名 native/build/Etch.app
 ./scripts/build-native.sh
@@ -154,13 +163,13 @@ Etch/
     ├── Info.plist                     # macOS App 元信息与版本号
     ├── Resources/                     # 应用图标与资源文件
     ├── NativeSupport/                 # Objective-C 系统采集、选区覆盖层、ImageIO 导出
-    ├── RustCore/                      # Rust 标注文档服务、零堆分配长图拼接引擎、C FFI
+    ├── RustCore/                      # Rust 标注文档服务、增量长图拼接引擎、C FFI
     ├── Sources/
     │   ├── CEtchCore/                 # Rust C ABI 头文件与 modulemap
     │   ├── EtchApp/                   # 应用入口 main.swift
     │   ├── EtchKit/                   # 核心 Swift 业务、编辑器、长截图会话与 UI
     │   └── EtchOCRHelper/             # 独立按需离线 OCR 子进程
-    └── Tests/EtchKitTests/            # 91 项 Swift 单元与 UI 工作流测试
+    └── Tests/EtchKitTests/            # Swift 单元与 UI 工作流测试
 ```
 
 ---

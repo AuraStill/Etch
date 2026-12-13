@@ -18,8 +18,9 @@ private final class OverlayWindow: NSPanel {
 
 /// 截图采集流程协调器：负责屏幕权限校验、即时弹出选区覆盖层、抓取覆盖层下方冻结画面，
 /// 并在用户确认后分发至普通裁切输出或 `ScrollCaptureSession` 滚动长截图会话。
+@MainActor
 public final class CaptureCoordinator {
-    struct DisplayGeometry {
+    struct DisplayGeometry: Sendable {
         let appKitFrame: CGRect
         let quartzFrame: CGRect
     }
@@ -40,7 +41,7 @@ public final class CaptureCoordinator {
 
     private let ensurePermission: () -> Bool
     private let displayUnderMouse: () -> DisplayGeometry?
-    private let captureSnapshot: (CGRect, Int) throws -> EtchImage
+    private let captureSnapshot: @Sendable (CGRect, Int) throws -> EtchImage
     private var captureID: UUID?
     private var intent: CaptureIntent = .normal
     private var display: DisplayGeometry?
@@ -67,7 +68,7 @@ public final class CaptureCoordinator {
     init(
         ensurePermission: @escaping () -> Bool,
         displayUnderMouse: @escaping () -> DisplayGeometry?,
-        captureSnapshot: @escaping (CGRect, Int) throws -> EtchImage
+        captureSnapshot: @escaping @Sendable (CGRect, Int) throws -> EtchImage
     ) {
         self.ensurePermission = ensurePermission
         self.displayUnderMouse = displayUnderMouse
@@ -105,7 +106,7 @@ public final class CaptureCoordinator {
             return
         }
 
-        let capture = { [weak self, captureSnapshot] in
+        let capture: @Sendable () -> Void = { [weak self, captureSnapshot] in
             PerformanceProbe.mark("capture_request")
             let result = Result {
                 try captureSnapshot(target.quartzFrame, windowNumber)
@@ -276,6 +277,9 @@ public final class CaptureCoordinator {
                 self?.onScrollNotice?(message, warning)
             } ready: { [weak self, targetPID] in
                 guard let self, self.captureID == captureID else { return }
+                // Restore the target without a second activation under Stage Manager.
+                NSApplication.shared.hide(nil)
+                NativeImage.moveCursor(to: targetPoint)
                 self.dismissOverlay()
                 self.screenImage = nil
                 self.onScrollSessionStarted?(targetPID, quartzRect)

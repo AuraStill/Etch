@@ -211,7 +211,7 @@ static NSPoint clamped_point(NSPoint point, NSRect bounds) {
   button.controlSize = NSControlSizeRegular;
   button.font = [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold];
   button.focusRingType = NSFocusRingTypeNone;
-  button.contentTintColor = NSColor.whiteColor;
+  button.contentTintColor = NSColor.labelColor;
   button.wantsLayer = YES;
   [button.heightAnchor constraintEqualToConstant:32].active = YES;
 }
@@ -224,12 +224,19 @@ static NSPoint clamped_point(NSPoint point, NSRect bounds) {
                   title:@"退出截图"
                  action:@selector(cancelSelection:)];
   self.exitButton.controlSize = NSControlSizeSmall;
-  self.exitButton.bezelStyle = NSBezelStyleTexturedRounded;
+  self.exitButton.bordered = NO;
+  self.exitButton.layer.cornerRadius = 10;
+  self.exitButton.layer.backgroundColor = [NSColor colorWithWhite:0.09 alpha:0.9].CGColor;
+  self.exitButton.attributedTitle = [[NSAttributedString alloc]
+      initWithString:@"退出截图"
+          attributes:@{NSForegroundColorAttributeName : NSColor.whiteColor,
+                       NSFontAttributeName : self.exitButton.font}];
+  [self.exitButton.widthAnchor constraintEqualToConstant:80].active = YES;
   self.exitButton.translatesAutoresizingMaskIntoConstraints = NO;
   [self addSubview:self.exitButton];
 
   self.hintBar = [[EtchCaptureHintView alloc] initWithFrame:NSZeroRect];
-  self.hintBar.material = NSVisualEffectMaterialHUDWindow;
+  self.hintBar.material = NSVisualEffectMaterialPopover;
   self.hintBar.blendingMode = NSVisualEffectBlendingModeWithinWindow;
   self.hintBar.state = NSVisualEffectStateActive;
   self.hintBar.wantsLayer = YES;
@@ -242,22 +249,22 @@ static NSPoint clamped_point(NSPoint point, NSRect bounds) {
 
   self.hintLabel = [NSTextField labelWithString:@""];
   self.hintLabel.font = [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold];
-  self.hintLabel.textColor = NSColor.whiteColor;
+  self.hintLabel.textColor = NSColor.labelColor;
   self.hintLabel.alignment = NSTextAlignmentCenter;
   self.hintLabel.translatesAutoresizingMaskIntoConstraints = NO;
   [self.hintBar addSubview:self.hintLabel];
 
   self.actionBar = [[NSVisualEffectView alloc] initWithFrame:NSZeroRect];
-  self.actionBar.material = NSVisualEffectMaterialHUDWindow;
+  self.actionBar.material = NSVisualEffectMaterialPopover;
   self.actionBar.blendingMode = NSVisualEffectBlendingModeWithinWindow;
   self.actionBar.state = NSVisualEffectStateActive;
   self.actionBar.wantsLayer = YES;
-  self.actionBar.layer.cornerRadius = 13;
+  self.actionBar.layer.cornerRadius = 16;
   self.actionBar.layer.borderWidth = 1;
   self.actionBar.layer.borderColor =
       [NSColor colorWithWhite:1 alpha:0.16].CGColor;
   self.actionBar.layer.shadowColor = NSColor.blackColor.CGColor;
-  self.actionBar.layer.shadowOpacity = 0.32;
+  self.actionBar.layer.shadowOpacity = 0.16;
   self.actionBar.layer.shadowRadius = 18;
   self.actionBar.layer.shadowOffset = CGSizeMake(0, -5);
   self.actionBar.hidden = YES;
@@ -290,8 +297,12 @@ static NSPoint clamped_point(NSPoint point, NSRect bounds) {
   [self configureButton:self.confirmButton
                   title:@"完成截图"
                  action:@selector(confirmSelection:)];
-  self.confirmButton.bezelStyle = NSBezelStyleTexturedRounded;
-  self.confirmButton.bezelColor = NSColor.controlAccentColor;
+  self.confirmButton.bordered = NO;
+  self.confirmButton.layer.cornerRadius = 9;
+  self.confirmButton.layer.backgroundColor = NSColor.controlAccentColor.CGColor;
+  [self.confirmButton.widthAnchor constraintGreaterThanOrEqualToConstant:94].active = YES;
+  self.cancelButton.toolTip = @"退出截图（Esc）";
+  self.exitButton.toolTip = self.cancelButton.toolTip;
   self.confirmButton.keyEquivalent = @"\r";
   [self setScrollIntent:self.scrollIntent];
   [self.actionStack addArrangedSubview:self.cancelButton];
@@ -377,11 +388,16 @@ static NSPoint clamped_point(NSPoint point, NSRect bounds) {
   _scrollIntent = scrollIntent;
   self.scrollButton.hidden = scrollIntent;
   self.scrollButton.title = @"长截图";
-  self.confirmButton.title = scrollIntent ? @"开始长截图" : @"完成截图";
+  self.confirmButton.attributedTitle = [[NSAttributedString alloc]
+      initWithString:scrollIntent ? @"开始长截图" : @"完成截图"
+          attributes:@{NSForegroundColorAttributeName : NSColor.whiteColor,
+                       NSFontAttributeName : self.confirmButton.font}];
+  self.confirmButton.toolTip = [self.confirmButton.title stringByAppendingString:@"（↩）"];
+  self.scrollButton.toolTip = scrollIntent ? @"向下扩展选区" : @"切换到滚动长截图";
   self.hintLabel.stringValue =
       scrollIntent
-          ? @"框选滚动内容  ·  Return 开始  ·  Esc 退出"
-          : @"拖动框选任意区域  ·  Return 完成  ·  Esc 退出";
+          ? @"框选滚动内容    ↩  开始    Esc  退出"
+          : @"拖动框选区域    ↩  完成    Esc  退出";
 }
 
 - (void)viewDidMoveToWindow {
@@ -468,9 +484,20 @@ static NSPoint clamped_point(NSPoint point, NSRect bounds) {
     [path stroke];
   }
 
-  NSString *dimensions =
-      [NSString stringWithFormat:@"%.0f × %.0f", NSWidth(self.selection),
-                                 NSHeight(self.selection)];
+  // Match safeCrop's outward rounding. Backing scale alone is inaccurate
+  // on scaled displays and before the native snapshot has arrived.
+  NSRect measuredRect = self.selection;
+  NSString *unit = @"点";
+  if (self.image != NULL && NSWidth(bounds) > 0 && NSHeight(bounds) > 0) {
+    CGFloat sx = CGImageGetWidth(self.image) / NSWidth(bounds);
+    CGFloat sy = CGImageGetHeight(self.image) / NSHeight(bounds);
+    CGRect pixels = CGRectApplyAffineTransform(self.selection, CGAffineTransformMakeScale(sx, sy));
+    measuredRect = CGRectIntegral(CGRectIntersection(pixels,
+        CGRectMake(0, 0, CGImageGetWidth(self.image), CGImageGetHeight(self.image))));
+    unit = @"px";
+  }
+  NSString *dimensions = [NSString stringWithFormat:@"%.0f × %.0f %@",
+      NSWidth(measuredRect), NSHeight(measuredRect), unit];
   NSDictionary<NSAttributedStringKey, id> *attributes = @{
     NSFontAttributeName : [NSFont monospacedDigitSystemFontOfSize:11
                                                           weight:NSFontWeightSemibold],
@@ -478,7 +505,7 @@ static NSPoint clamped_point(NSPoint point, NSRect bounds) {
   };
   NSSize measured = [dimensions sizeWithAttributes:attributes];
   NSRect badge = NSMakeRect(
-      NSMinX(self.selection) + 7,
+      fmax(4, fmin(NSMinX(self.selection) + 7, NSWidth(bounds) - measured.width - 20)),
       NSMinY(self.selection) > 38 ? NSMinY(self.selection) - 29
                                   : NSMinY(self.selection) + 8,
       measured.width + 16, 22);
@@ -638,6 +665,7 @@ static NSPoint clamped_point(NSPoint point, NSRect bounds) {
   self.handle = EtchSelectionHandleNone;
   if (![self hasValidSelection]) {
     self.selection = NSZeroRect;
+    [self setScrollIntent:self.scrollIntent];
     self.hintBar.hidden = NO;
     self.hintLabel.hidden = NO;
     [self setNeedsDisplay:YES];
@@ -660,6 +688,11 @@ static NSPoint clamped_point(NSPoint point, NSRect bounds) {
     self.scrollButton.hidden = expandedHeight <= NSHeight(self.selection);
     self.scrollButton.title = [NSString stringWithFormat:@"扩展到 %.0f 点", expandedHeight];
   }
+  self.hintLabel.stringValue = self.scrollIntent
+      ? @"方向键微调    ↩  开始长截图    Esc  退出"
+      : @"方向键微调    ↩  完成截图    Esc  退出";
+  self.hintBar.hidden = NSMinY(self.selection) < 86;
+  self.hintLabel.hidden = self.hintBar.hidden;
   [self layoutSubtreeIfNeeded];
   NSSize size = self.actionBar.fittingSize;
   CGFloat edge = 12;
@@ -676,6 +709,9 @@ static NSPoint clamped_point(NSPoint point, NSRect bounds) {
   x = fmin(fmax(x, edge), NSWidth(self.bounds) - size.width - edge);
   self.actionBar.frame = NSMakeRect(x, y, size.width, size.height);
   self.actionBar.hidden = NO;
+  if (NSIntersectsRect(self.actionBar.frame, self.hintBar.frame)) {
+    self.hintBar.hidden = YES;
+  }
 }
 
 - (void)commitAction:(int32_t)action {
@@ -688,6 +724,7 @@ static NSPoint clamped_point(NSPoint point, NSRect bounds) {
     self.hintLabel.stringValue = @"正在启动长截图，请稍候…  ·  Esc 取消";
     self.hintLabel.hidden = NO;
     self.hintBar.hidden = NO;
+    self.confirmButton.layer.backgroundColor = NSColor.clearColor.CGColor;
     self.confirmButton.title = @"正在启动…";
     self.confirmButton.enabled = NO;
     self.scrollButton.enabled = NO;

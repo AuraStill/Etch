@@ -275,7 +275,7 @@ final class RustCoreTests: XCTestCase {
                 matchedFrames: 2,
                 resynchronizations: 1
             ),
-            "检测到快速滚动跳跃，长图已自动恢复；跳跃区间的内容可能缺失，建议以适中速度连续滚动。"
+            "滚动距离过大，已保留最后能连续拼接的画面。末尾内容可能缺失。"
         )
     }
 
@@ -359,6 +359,24 @@ final class RustCoreTests: XCTestCase {
         XCTAssertTrue(try document.snapshot().items.isEmpty)
     }
 
+    func testRapidMotionWithoutWheelEventsKeepsIntermediateViewports() {
+        let image = makeImage(width: 100, height: 100, color: .red)
+        var buffer = ScrollFrameBuffer()
+        for i in 1...4 {
+            buffer.observe(ScrollCaptureQueuedFrame(
+                image: image, sequence: UInt64(i),
+                receivedAt: Date(timeIntervalSinceReferenceDate: Double(i) / 60)
+            ))
+        }
+        XCTAssertEqual(ScrollCaptureCommitPolicy.motionReason(
+            observedMotion: true, bufferedChanges: buffer.count, stableFrameCount: 0,
+            idleDuration: 1, hasAcceptedFrame: false, hasQueuedFrame: true,
+            commitInFlight: false, sinceLastCommit: 0.05
+        ), .continuous)
+        let end = ScrollCaptureQueuedFrame(image: image, sequence: 5, receivedAt: Date())
+        XCTAssertEqual(buffer.drain(through: end).map(\.sequence), [1, 2, 3, 4, 5])
+    }
+
     func testFastScrollBurstPreservesEveryRowOfLongPage() throws {
         let width = 480
         let pageHeight = 2_800
@@ -427,6 +445,25 @@ final class RustCoreTests: XCTestCase {
         XCTAssertEqual(result.rgba.count, 8 * 12 * 4)
         XCTAssertEqual(result.rgba[0], 10)
         XCTAssertEqual(result.rgba[3], 255)
+    }
+
+    func testFinishingConsumesTheStitcherOnlyOnce() throws {
+        let image = makeImage(width: 12, height: 16, color: .blue)
+        let stitcher = try RustStitcher(image: image)
+        XCTAssertEqual(try stitcher.finish().rgba, image.rgba)
+        XCTAssertThrowsError(try stitcher.finish())
+        XCTAssertThrowsError(try stitcher.matchFrame(image))
+    }
+
+    func testInvalidCropCannotFabricatePixelsOrTrapOnIntegerConversion() throws {
+        let image = makeImage(width: 20, height: 20, color: .red)
+        for x: CGFloat in [.infinity, -.infinity, .nan] {
+            XCTAssertFalse(CaptureRect(x: x, y: 0, w: 8, h: 8).isValid)
+        }
+        XCTAssertThrowsError(try NativeImage.safeCrop(image, rect: .init(x: -20, y: 0, w: 6, h: 8)))
+        let clipped = try NativeImage.safeCrop(image, rect: .init(x: -2.5, y: 4.2, w: 10, h: 8))
+        XCTAssertEqual(clipped.width, 8)
+        XCTAssertEqual(clipped.height, 9)
     }
 
     func testScrollFramesAreNormalizedToOnePixelSize() {

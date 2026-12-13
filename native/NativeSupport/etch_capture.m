@@ -8,6 +8,7 @@
 // - 全局滚轮监测区域（`etch_scroll_region`）由 `os_unfair_lock` 保护，避免主线程与全局事件回调数据竞争。
 
 #import <AppKit/AppKit.h>
+#import <ApplicationServices/ApplicationServices.h>
 #import <Accelerate/Accelerate.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreVideo/CoreVideo.h>
@@ -42,6 +43,7 @@ typedef struct {
   void *object;
 } EtchScrollStreamHandle;
 
+static char etch_sample_queue_key;
 static id etch_scroll_monitor = nil;
 static _Atomic(uint64_t) etch_scroll_event_count = 0;
 static _Atomic(int64_t) etch_scroll_distance_millipoints = 0;
@@ -58,11 +60,11 @@ static char *copy_error(NSString *message) {
   return utf8 == NULL ? NULL : strdup(utf8);
 }
 
-static CGColorSpaceRef etch_device_rgb_space(void) {
+static CGColorSpaceRef etch_srgb_space(void) {
   static CGColorSpaceRef space = NULL;
   static dispatch_once_t once;
   dispatch_once(&once, ^{
-    space = CGColorSpaceCreateDeviceRGB();
+    space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
   });
   return space;
 }
@@ -193,6 +195,7 @@ static CGImageRef etch_capture_sck_image_sync(
 @public
   os_unfair_lock _callback_lock;
   _Atomic(bool) _stream_stopped;
+  NSError *_stop_error;  // Guarded by _callback_lock.
 }
 @property(nonatomic, strong) SCStream *stream;
 @property(nonatomic) dispatch_queue_t sample_queue;
@@ -262,23 +265,32 @@ static CGImageRef etch_capture_sck_image_sync(
           .rowBytes = target_stride,
       };
       const uint8_t permutation[4] = {2, 1, 0, 3};
-      vImagePermuteChannels_ARGB8888(
+      vImage_Error result = vImagePermuteChannels_ARGB8888(
           &src, &dst, permutation, kvImageNoFlags);
-      self.callback(rgba, target_stride * height, (uint32_t)width,
-                    (uint32_t)height, self.callback_context);
+      // Swift consumes only the copy. Return the source to the screen
+      // capture pool before normalizing or fingerprinting the frame.
+      CVPixelBufferUnlockBaseAddress(pixel_buffer, kCVPixelBufferLock_ReadOnly);
+      if (result == kvImageNoError && self.accepts_frames) {
+        self.callback(rgba, target_stride * height, (uint32_t)width,
+                      (uint32_t)height, self.callback_context);
+      } else {
+        free(rgba);
+      }
+      return;
     }
   }
   CVPixelBufferUnlockBaseAddress(pixel_buffer, kCVPixelBufferLock_ReadOnly);
 }
 
 - (void)stream:(__unused SCStream *)stream didStopWithError:(NSError *)error {
-  atomic_store_explicit(&_stream_stopped, true, memory_order_release);
-  self.accepts_frames = NO;
   if (error != nil) {
     NSLog(@"Etch SCStream stopped with error (%ld): %@", (long)error.code,
           error.localizedDescription);
   }
   os_unfair_lock_lock(&_callback_lock);
+  _stop_error = error;
+  atomic_store_explicit(&_stream_stopped, true, memory_order_release);
+  self.accepts_frames = NO;
   EtchStreamStoppedCallback stopped = self.stopped_callback;
   void *context = self.callback_context;
   self.stopped_callback = NULL;
@@ -357,6 +369,7 @@ int32_t etch_capture_rect_rgba(double x, double y, double width, double height,
       configuration.height = (size_t)llround(height * scale);
       configuration.showsCursor = NO;
       configuration.pixelFormat = kCVPixelFormatType_32BGRA;
+      configuration.colorSpaceName = kCGColorSpaceSRGB;
       configuration.scalesToFit = NO;
       configuration.preservesAspectRatio = YES;
 
@@ -402,7 +415,7 @@ static int32_t etch_capture_image_result(CGImageRef image,
       kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big;
   CGContextRef context =
       CGBitmapContextCreate(pixels, pixel_width, pixel_height, 8, bytes_per_row,
-                            etch_device_rgb_space(), bitmap_info);
+                            etch_srgb_space(), bitmap_info);
   if (pixels == NULL || context == NULL) {
     free(pixels);
     if (context != NULL) {
@@ -485,6 +498,7 @@ int32_t etch_capture_rect_window_rgba(uint32_t window_id, double x, double y,
         configuration.height = (size_t)llround(height * scale);
         configuration.showsCursor = NO;
         configuration.pixelFormat = kCVPixelFormatType_32BGRA;
+        configuration.colorSpaceName = kCGColorSpaceSRGB;
         configuration.scalesToFit = NO;
         configuration.preservesAspectRatio = YES;
 
@@ -562,7 +576,7 @@ int32_t etch_capture_region_signature(double x, double y, double width,
   uint8_t pixels[32 * 32 * 4];
   CGContextRef context = CGBitmapContextCreate(
       pixels, sample_width, sample_height, 8, sample_width * 4,
-      etch_device_rgb_space(),
+      etch_srgb_space(),
       kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
   if (context == NULL) {
     CGImageRelease(image);
@@ -845,15 +859,18 @@ static EtchScrollStreamHandle *etch_scroll_stream_start_modern(
       }
     }
   }
+  // A target may close between selection and a stream retry. Falling back
+  // to a display filter would capture an unrelated window behind it.
+  if (target_window_id != 0 && target_window == nil) {
+    *error = copy_error(@"The selected window is no longer available");
+    return NULL;
+  }
   SCDisplay *display = nil;
   for (SCDisplay *candidate in content.displays) {
     if (CGRectContainsPoint(candidate.frame, center)) {
       display = candidate;
       break;
     }
-  }
-  if (display == nil && content.displays.count > 0) {
-    display = content.displays.firstObject;
   }
   if (display == nil) {
     *error = copy_error(@"No display is available for scroll capture");
@@ -905,7 +922,10 @@ static EtchScrollStreamHandle *etch_scroll_stream_start_modern(
   configuration.minimumFrameInterval = CMTimeMake(
       1, (int32_t)(frames_per_second == 0 ? 30 : MIN(frames_per_second, 60)));
   configuration.queueDepth = 8;
+  // Stream bytes are consumed directly. Request the same color space as
+  // screenshots, even on displays with a custom color profile.
   configuration.pixelFormat = kCVPixelFormatType_32BGRA;
+  configuration.colorSpaceName = kCGColorSpaceSRGB;
   configuration.showsCursor = NO;
   if (@available(macOS 15.0, *)) {
     configuration.showMouseClicks = NO;
@@ -919,6 +939,8 @@ static EtchScrollStreamHandle *etch_scroll_stream_start_modern(
   EtchRegionFrameOutput *output = [[EtchRegionFrameOutput alloc] init];
   output.sample_queue = dispatch_queue_create(
       "com.etch.screenshot.scroll-stream", DISPATCH_QUEUE_SERIAL);
+  dispatch_queue_set_specific(output.sample_queue, &etch_sample_queue_key,
+                              (__bridge void *)output, NULL);
   output.callback = callback;
   output.stopped_callback = NULL;
   output.callback_context = context;
@@ -961,21 +983,32 @@ static EtchScrollStreamHandle *etch_scroll_stream_start_modern(
     return NULL;
   }
 
-  os_unfair_lock_lock(&output->_callback_lock);
-  output.stopped_callback = stopped_callback;
-  output.accepts_frames = YES;
-  os_unfair_lock_unlock(&output->_callback_lock);
+  // Publish callbacks only after all fallible setup. The Swift sink is
+  // unretained and may disappear the instant a failed start returns.
   EtchScrollStreamHandle *handle = calloc(1, sizeof(*handle));
   if (handle == NULL) {
-    os_unfair_lock_lock(&output->_callback_lock);
-    output.accepts_frames = NO;
-    output.stopped_callback = NULL;
-    os_unfair_lock_unlock(&output->_callback_lock);
     [output.stream stopCaptureWithCompletionHandler:nil];
+    [output.stream removeStreamOutput:output type:SCStreamOutputTypeScreen error:nil];
+    output.stream = nil;
     *error = copy_error(@"Unable to allocate scroll stream handle");
     return NULL;
   }
   handle->object = (__bridge_retained void *)output;
+  os_unfair_lock_lock(&output->_callback_lock);
+  if (atomic_load_explicit(&output->_stream_stopped, memory_order_acquire)) {
+    // The system can stop the stream between startCapture and publication.
+    // Forward the original code exactly once, including a user stop (-3817).
+    NSError *early_error = output->_stop_error;
+    os_unfair_lock_unlock(&output->_callback_lock);
+    if (stopped_callback != NULL) {
+      stopped_callback((int32_t)early_error.code,
+                       early_error.localizedDescription.UTF8String, context);
+    }
+  } else {
+    output.stopped_callback = stopped_callback;
+    output.accepts_frames = YES;
+    os_unfair_lock_unlock(&output->_callback_lock);
+  }
   return handle;
 }
 
@@ -1023,22 +1056,26 @@ void etch_scroll_stream_stop(EtchScrollStreamHandle *handle) {
   // The output callback context points at an unretained Swift sink. Drain the
   // serial sample queue before releasing the output so an already enqueued
   // callback cannot retain a dangling context pointer.
-  dispatch_sync(output.sample_queue, ^{
-  });
-  if (!atomic_load_explicit(&output->_stream_stopped, memory_order_acquire)) {
-    dispatch_semaphore_t stopped = dispatch_semaphore_create(0);
-    [output.stream
-        stopCaptureWithCompletionHandler:^(__unused NSError *capture_error) {
-          dispatch_semaphore_signal(stopped);
-        }];
-    dispatch_semaphore_wait(stopped,
-                            dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+  if (dispatch_get_specific(&etch_sample_queue_key) != (__bridge void *)output) {
+    dispatch_sync(output.sample_queue, ^{});
   }
-  [output.stream removeStreamOutput:output
-                               type:SCStreamOutputTypeScreen
-                              error:nil];
+  SCStream *stream = output.stream;
   output.stream = nil;
+  // No Swift callbacks remain. Keep the stream alive while stopping, without
+  // blocking the main thread for the former two-second timeout.
+  if (!atomic_load_explicit(&output->_stream_stopped, memory_order_acquire)) {
+    [stream stopCaptureWithCompletionHandler:^(__unused NSError *capture_error) {
+      [stream removeStreamOutput:output type:SCStreamOutputTypeScreen error:nil];
+    }];
+  } else {
+    [stream removeStreamOutput:output type:SCStreamOutputTypeScreen error:nil];
+  }
   free(handle);
+}
+
+bool etch_request_scroll_accessibility(void) {
+  NSDictionary *options = @{(__bridge NSString *)kAXTrustedCheckOptionPrompt : @YES};
+  return AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)options);
 }
 
 static CGPoint etch_scroll_event_location(NSEvent *event) {

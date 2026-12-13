@@ -47,7 +47,7 @@ final class PinCanvasView: NSView {
     var onClose: (() -> Void)?
 
     private let viewport: ImageViewportState
-    private lazy var overview = NativeImage.displayImage(image.cgImage)
+    private lazy var renderer = ImageTileRenderer(image: image.cgImage)
     private var layout = ImageLayout(imageWidth: 1, imageHeight: 1, in: .zero)
     private var windowDrag: FloatingWindowDragState?
     private weak var zoomLabel: NSTextField?
@@ -94,21 +94,17 @@ final class PinCanvasView: NSView {
         close.translatesAutoresizingMaskIntoConstraints = false
         addSubview(close)
 
-        let controls = NSVisualEffectView()
-        controls.material = .hudWindow
-        controls.blendingMode = .withinWindow
-        controls.state = .active
-        controls.wantsLayer = true
-        controls.layer?.cornerRadius = 15
-        controls.layer?.masksToBounds = true
-        controls.layer?.borderWidth = 1
-        controls.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
+        let controls = EtchPanelView(withinWindow: true, radius: 15)
         controls.translatesAutoresizingMaskIntoConstraints = false
         addSubview(controls)
+        let center = controls.centerXAnchor.constraint(equalTo: centerXAnchor)
+        center.priority = .defaultHigh
         NSLayoutConstraint.activate([
             close.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
             close.topAnchor.constraint(equalTo: topAnchor, constant: 10),
-            controls.centerXAnchor.constraint(equalTo: centerXAnchor),
+            center,
+            controls.leadingAnchor.constraint(greaterThanOrEqualTo: close.trailingAnchor, constant: 6),
+            controls.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -8),
             controls.topAnchor.constraint(equalTo: topAnchor, constant: 10),
             controls.heightAnchor.constraint(equalToConstant: 30),
         ])
@@ -133,7 +129,7 @@ final class PinCanvasView: NSView {
         ))
         let label = NSTextField(labelWithString: "100%")
         label.font = .monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
-        label.textColor = .white
+        label.textColor = .labelColor
         label.alignment = .center
         label.translatesAutoresizingMaskIntoConstraints = false
         label.widthAnchor.constraint(equalToConstant: 46).isActive = true
@@ -165,7 +161,7 @@ final class PinCanvasView: NSView {
             action: action
         )
         button.isBordered = false
-        button.contentTintColor = .white
+        button.contentTintColor = symbol == "xmark" ? .white : .labelColor
         button.toolTip = help
         button.translatesAutoresizingMaskIntoConstraints = false
         button.widthAnchor.constraint(equalToConstant: 28).isActive = true
@@ -174,41 +170,12 @@ final class PinCanvasView: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        NSColor(calibratedWhite: 0.08, alpha: 0.94).setFill()
+        EtchDesign.workspace.setFill()
         dirtyRect.fill()
         layout = viewport.layout(in: bounds)
-        let visible = layout.rect.intersection(bounds).intersection(dirtyRect)
-        guard !visible.isEmpty,
-              layout.rect.width > 0, layout.rect.height > 0,
-              let context = NSGraphicsContext.current?.cgContext
-        else { return }
-        let backingScale = window?.backingScaleFactor ?? 1
-        let source = max(layout.rect.width, layout.rect.height) * backingScale <= 2048
-            ? overview
-            : image.cgImage
-        let sx = CGFloat(source.width) / layout.rect.width
-        let sy = CGFloat(source.height) / layout.rect.height
-        let sourceRect = CGRect(
-            x: (visible.minX - layout.rect.minX) * sx,
-            y: (visible.minY - layout.rect.minY) * sy,
-            width: visible.width * sx,
-            height: visible.height * sy
-        ).integral.intersection(CGRect(x: 0, y: 0, width: source.width, height: source.height))
-        if let tile = source.cropping(to: sourceRect) {
-            let destination = CGRect(
-                x: layout.rect.minX + sourceRect.minX / sx,
-                y: layout.rect.minY + sourceRect.minY / sy,
-                width: sourceRect.width / sx,
-                height: sourceRect.height / sy
-            )
-            context.saveGState()
-            context.interpolationQuality = .high
-            context.translateBy(x: destination.minX, y: destination.maxY)
-            context.scaleBy(x: 1, y: -1)
-            context.draw(tile, in: CGRect(origin: .zero, size: destination.size))
-            context.restoreGState()
-        }
-        NSColor.white.withAlphaComponent(0.2).setStroke()
+        renderer.draw(in: layout.rect, dirtyRect: bounds.intersection(dirtyRect),
+                      backingScale: window?.backingScaleFactor ?? 1)
+        NSColor.separatorColor.setStroke()
         let border = NSBezierPath(
             roundedRect: layout.rect,
             xRadius: 4,
@@ -423,7 +390,7 @@ public final class PinWindowController: NSWindowController, NSWindowDelegate {
         window.isMovableByWindowBackground = true
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         window.becomesKeyOnlyIfNeeded = false
-        window.minSize = NSSize(width: 180, height: 120)
+        window.minSize = NSSize(width: 204, height: 120)
         let pinCanvas = PinCanvasView(image: image)
         canvas = pinCanvas
         window.contentView = pinCanvas
@@ -443,7 +410,7 @@ public final class PinWindowController: NSWindowController, NSWindowDelegate {
     }
 
     public func show() {
-        window?.makeKeyAndOrderFront(nil)
+        if let window { EtchDesign.reveal(window, activate: true) }
         window?.makeFirstResponder(canvas)
     }
 

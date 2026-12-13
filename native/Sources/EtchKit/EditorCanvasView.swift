@@ -1,212 +1,13 @@
 import AppKit
 import Foundation
 
-final class AnnotationTextView: NSTextView {
-    var onFinish: (() -> Void)?
-    var onCancel: (() -> Void)?
-    var onSave: (() -> Void)?
-    var onAdjustFontSize: ((CGFloat) -> Void)?
-    var onResetFontSize: (() -> Void)?
-    var placeholder = "输入文字…"
-
-    override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
-        guard string.isEmpty, !hasMarkedText() else { return }
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.lineBreakMode = .byWordWrapping
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: font ?? NSFont.systemFont(ofSize: 16),
-            .foregroundColor: (textColor ?? .labelColor).withAlphaComponent(0.55),
-            .paragraphStyle: paragraph,
-        ]
-        let originX = textContainerInset.width + (textContainer?.lineFragmentPadding ?? 0)
-        let originY = textContainerInset.height
-        let drawRect = CGRect(
-            x: originX,
-            y: originY,
-            width: max(0, bounds.width - originX * 2),
-            height: max(0, bounds.height - originY * 2)
-        )
-        NSString(string: placeholder).draw(
-            with: drawRect,
-            options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
-            attributes: attributes
-        )
-    }
-
-    override func didChangeText() {
-        super.didChangeText()
-        needsDisplay = true
-    }
-
-    override func keyDown(with event: NSEvent) {
-        if event.keyCode == 53 {
-            // If an IME composition is active, let Escape cancel the composition first.
-            if hasMarkedText() {
-                super.keyDown(with: event)
-                return
-            }
-            onCancel?()
-            return
-        }
-        if event.modifierFlags.contains(.command) {
-            if event.keyCode == 36 || event.keyCode == 76 {
-                onFinish?()
-                return
-            }
-            switch event.charactersIgnoringModifiers?.lowercased() {
-            case "s":
-                onSave?()
-                return
-            case "=", "+":
-                onAdjustFontSize?(2)
-                return
-            case "-":
-                onAdjustFontSize?(-2)
-                return
-            case "0":
-                onResetFontSize?()
-                return
-            default:
-                break
-            }
-        }
-        super.keyDown(with: event)
-    }
-}
-
-/// Non-focus-stealing button so clicking A− / A+ keeps the text caret active.
-private final class InlineFormatButton: NSButton {
-    override var acceptsFirstResponder: Bool { false }
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        super.hitTest(point)
-    }
-}
-
-/// Compact frosted glass pill shown above/below a Note or Text box during live editing.
-private final class InlineTextFormatBar: NSVisualEffectView {
-    var onDecreaseSize: (() -> Void)?
-    var onIncreaseSize: (() -> Void)?
-    var onResetSize: (() -> Void)?
-    var onDone: (() -> Void)?
-
-    private let sizeLabel = NSTextField(labelWithString: "19px")
-
-    override init(frame: NSRect) {
-        super.init(frame: frame)
-        material = .hudWindow
-        blendingMode = .withinWindow
-        state = .active
-        wantsLayer = true
-        layer?.cornerRadius = 11
-        layer?.masksToBounds = true
-        layer?.borderWidth = 1
-        layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
-
-        let stack = NSStackView()
-        stack.orientation = .horizontal
-        stack.alignment = .centerY
-        stack.spacing = 4
-        stack.edgeInsets = NSEdgeInsets(top: 3, left: 6, bottom: 3, right: 6)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(stack)
-
-        let minus = makeButton(title: "A−", help: "缩小字号（⌘−）", action: #selector(handleDecrease))
-        let plus = makeButton(title: "A+", help: "增大字号（⌘+）", action: #selector(handleIncrease))
-
-        sizeLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
-        sizeLabel.textColor = .white.withAlphaComponent(0.9)
-        sizeLabel.alignment = .center
-        sizeLabel.toolTip = "点击恢复默认字号（⌘0）"
-        sizeLabel.translatesAutoresizingMaskIntoConstraints = false
-        sizeLabel.widthAnchor.constraint(equalToConstant: 36).isActive = true
-        let resetClick = NSClickGestureRecognizer(target: self, action: #selector(handleReset))
-        sizeLabel.addGestureRecognizer(resetClick)
-
-        let divider = NSView()
-        divider.wantsLayer = true
-        divider.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.18).cgColor
-        divider.translatesAutoresizingMaskIntoConstraints = false
-        divider.widthAnchor.constraint(equalToConstant: 1).isActive = true
-        divider.heightAnchor.constraint(equalToConstant: 14).isActive = true
-
-        let done = makeButton(title: "完成", help: "完成编辑（⌘↩）", action: #selector(handleDone), accented: true)
-
-        [minus, sizeLabel, plus, divider, done].forEach(stack.addArrangedSubview)
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: trailingAnchor),
-            stack.topAnchor.constraint(equalTo: topAnchor),
-            stack.bottomAnchor.constraint(equalTo: bottomAnchor),
-        ])
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) { fatalError() }
-
-    func update(fontSize: CGFloat) {
-        sizeLabel.stringValue = "\(Int(fontSize.rounded()))px"
-    }
-
-    func position(around targetFrame: CGRect, in containerBounds: CGRect) {
-        layoutSubtreeIfNeeded()
-        let size = fittingSize
-        let margin: CGFloat = 8
-        let gap: CGFloat = 6
-        var y = targetFrame.minY - size.height - gap
-        if y < margin {
-            y = targetFrame.maxY + gap
-        }
-        if y + size.height > containerBounds.maxY - margin {
-            y = max(margin, containerBounds.maxY - size.height - margin)
-        }
-        let x = min(
-            max(margin, targetFrame.minX),
-            max(margin, containerBounds.maxX - size.width - margin)
-        )
-        frame = CGRect(x: x, y: y, width: size.width, height: size.height)
-    }
-
-    private func makeButton(
-        title: String,
-        help: String,
-        action: Selector,
-        accented: Bool = false
-    ) -> NSButton {
-        let button = InlineFormatButton(title: title, target: self, action: action)
-        button.refusesFirstResponder = true
-        button.isBordered = false
-        button.wantsLayer = true
-        button.font = .systemFont(ofSize: 11, weight: .semibold)
-        button.contentTintColor = .white
-        button.attributedTitle = NSAttributedString(
-            string: title,
-            attributes: [
-                .font: NSFont.systemFont(ofSize: 11, weight: .semibold),
-                .foregroundColor: NSColor.white,
-            ]
-        )
-        button.layer?.cornerRadius = 6
-        button.layer?.backgroundColor = accented
-            ? NSColor.controlAccentColor.cgColor
-            : NSColor.white.withAlphaComponent(0.12).cgColor
-        button.toolTip = help
-        button.translatesAutoresizingMaskIntoConstraints = false
-        button.widthAnchor.constraint(greaterThanOrEqualToConstant: accented ? 40 : 28).isActive = true
-        button.heightAnchor.constraint(equalToConstant: 22).isActive = true
-        return button
-    }
-
-    @objc private func handleDecrease() { onDecreaseSize?() }
-    @objc private func handleIncrease() { onIncreaseSize?() }
-    @objc private func handleReset() { onResetSize?() }
-    @objc private func handleDone() { onDone?() }
-}
-
 public final class EditorCanvasView: NSView, NSTextViewDelegate {
     public let image: EtchImage
     public let documentHandle: RustDocument
-    public private(set) var document: AnnotationDocument
+    public private(set) var document: AnnotationDocument {
+        didSet { hitOrder = nil }
+    }
+    private var hitOrder: [Annotation]?
     public var tool: EtchTool = .select {
         didSet { window?.invalidateCursorRects(for: self); invalidateCanvas() }
     }
@@ -218,7 +19,8 @@ public final class EditorCanvasView: NSView, NSTextViewDelegate {
         didSet { if oldValue != selectedID { onChange?() } }
     }
     var styleTarget: Annotation? {
-        document.items.first { $0.id == selectedID && (tool == .select || tool == $0.kind) }
+        guard let selectedID else { return nil }
+        return document.items.first { $0.id == selectedID && (tool == .select || tool == $0.kind) }
     }
     var styleKind: EtchTool { styleTarget?.kind ?? tool }
     var currentStyle: AnnotationStyle {
@@ -329,18 +131,26 @@ public final class EditorCanvasView: NSView, NSTextViewDelegate {
         fatalError("init(coder:) has not been implemented")
     }
 
+    #if compiler(>=6.2)
+    isolated deinit {
+        if let resignKeyObserver {
+            NotificationCenter.default.removeObserver(resignKeyObserver)
+        }
+    }
+    #else
     deinit {
         if let resignKeyObserver {
             NotificationCenter.default.removeObserver(resignKeyObserver)
         }
     }
+    #endif
 
     public override var isFlipped: Bool { true }
     public override var acceptsFirstResponder: Bool { true }
 
     public override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
-        NSColor.underPageBackgroundColor.setFill()
+        EtchDesign.workspace.setFill()
         dirtyRect.fill()
         synchronizeImageLayout()
     }
@@ -407,7 +217,7 @@ public final class EditorCanvasView: NSView, NSTextViewDelegate {
                 object: window,
                 queue: .main
             ) { [weak self] _ in
-                self?.releaseSpacePan()
+                MainActor.assumeIsolated { self?.releaseSpacePan() }
             }
         }
         reportZoom()
@@ -830,6 +640,12 @@ public final class EditorCanvasView: NSView, NSTextViewDelegate {
         try AnnotationRenderer.rasterize(image: image, document: outputDocument())
     }
 
+    func matchesExport(_ snapshot: AnnotationDocument) -> Bool {
+        // A draft or an in-progress drag may not yet have a Rust revision.
+        guard editingID == nil, preview == nil, case .none = dragMode else { return false }
+        return document == snapshot
+    }
+
     func outputDocument() throws -> AnnotationDocument {
         try commitTextEditing()
         return document
@@ -883,7 +699,14 @@ public final class EditorCanvasView: NSView, NSTextViewDelegate {
 
     func annotationHitTest(_ point: CGPoint, kind: EtchTool? = nil) -> Annotation? {
         let tolerance = max(2, 9 / max(imageLayout.scale, 0.001))
-        let ordered = document.items.sorted { $0.common.z > $1.common.z }
+        // Mouse moves reuse the same z order until the document changes.
+        let ordered: [Annotation]
+        if let hitOrder {
+            ordered = hitOrder
+        } else {
+            ordered = document.items.sorted { $0.common.z > $1.common.z }
+            hitOrder = ordered
+        }
         if kind == nil || kind == .step,
             let badge = ordered.first(where: { badgeContains(point, item: $0) })
         {

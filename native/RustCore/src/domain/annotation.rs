@@ -83,7 +83,9 @@ impl Annotation {
                 && rect.x + rect.w <= max_x + 0.5
                 && rect.y + rect.h <= max_y + 0.5
         };
-        let text_valid = |text: &str| text.chars().count() <= 4_000;
+        let positive = |n: f32| n.is_finite() && n > 0.0;
+        let text_valid =
+            |text: &str, size| positive(size) && text.chars().take(4_001).count() <= 4_000;
 
         let valid = match self {
             Self::Note(value) => {
@@ -91,7 +93,7 @@ impl Annotation {
                     && valid_point(&value.arrow_tip)
                     && value.line_end.as_ref().is_none_or(&valid_point)
                     && valid_point(&value.text_anchor)
-                    && text_valid(&value.text)
+                    && text_valid(&value.text, value.font_size)
             }
             Self::Step(value) => {
                 valid_point(&value.circle_center)
@@ -99,19 +101,25 @@ impl Annotation {
                     && valid_point(&value.text_anchor)
                     && value.radius.is_finite()
                     && value.radius > 0.0
-                    && text_valid(&value.text)
+                    && text_valid(&value.text, value.font_size)
             }
-            Self::Rect(value) => valid_rect(&value.rect) && value.stroke > 0.0,
+            Self::Rect(value) => valid_rect(&value.rect) && positive(value.stroke),
             Self::Arrow(value) => {
-                valid_point(&value.from) && valid_point(&value.to) && value.stroke > 0.0
+                valid_point(&value.from) && valid_point(&value.to) && positive(value.stroke)
             }
-            Self::Text(value) => valid_point(&value.anchor) && text_valid(&value.text),
-            Self::Highlight(value) => !value.areas.is_empty() && value.areas.iter().all(valid_rect),
+            Self::Text(value) => {
+                valid_point(&value.anchor) && text_valid(&value.text, value.font_size)
+            }
+            Self::Highlight(value) => {
+                (0.0..=1.0).contains(&value.mask_opacity)
+                    && !value.areas.is_empty()
+                    && value.areas.iter().all(valid_rect)
+            }
             Self::Mosaic(value) => valid_rect(&value.rect) && value.block >= 2,
             Self::Pen(value) | Self::Marker(value) => {
                 value.points.len() >= 2
                     && value.points.iter().all(valid_point)
-                    && value.stroke > 0.0
+                    && positive(value.stroke)
             }
         };
         if !valid {
@@ -242,9 +250,15 @@ impl AnnotationDocument {
                 .count() as u32
                 + 1;
         }
+        let next_z = z
+            .checked_add(1)
+            .ok_or_else(|| AppError::InvalidArg("标注图层已达上限".to_owned()))?;
+        let next_seq = seq
+            .checked_add(1)
+            .ok_or_else(|| AppError::InvalidArg("标注序号已达上限".to_owned()))?;
         self.items.push(annotation);
-        self.next_z += 1;
-        self.next_seq += 1;
+        self.next_z = next_z;
+        self.next_seq = next_seq;
         self.bump();
         Ok(id)
     }

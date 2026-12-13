@@ -192,10 +192,8 @@ public enum NativeImage {
         if image.width == width, image.height == height {
             return image
         }
-        let (rowBytes, rowOverflow) = Int(width).multipliedReportingOverflow(by: 4)
-        let (byteCount, byteOverflow) = rowBytes.multipliedReportingOverflow(by: Int(height))
-        guard !rowOverflow, !byteOverflow, byteCount > 0 else { return nil }
-        var data = Data(count: byteCount)
+        guard let layout = RGBALayout(width: Int(width), height: Int(height)) else { return nil }
+        var data = Data(count: layout.byteCount)
         let drew = data.withUnsafeMutableBytes {
             (raw: UnsafeMutableRawBufferPointer) -> Bool in
             guard let context = CGContext(
@@ -203,7 +201,7 @@ public enum NativeImage {
                 width: Int(width),
                 height: Int(height),
                 bitsPerComponent: 8,
-                bytesPerRow: rowBytes,
+                bytesPerRow: layout.rowBytes,
                 space: CGColorSpace.etchDeviceRGB,
                 bitmapInfo: CGBitmapInfo.etchRGBA.rawValue
             ) else {
@@ -363,7 +361,8 @@ public enum NativeImage {
     public static func pixelData(from image: CGImage) -> Data? {
         let width = image.width
         let height = image.height
-        var data = Data(count: width * height * 4)
+        guard let layout = RGBALayout(width: width, height: height) else { return nil }
+        var data = Data(count: layout.byteCount)
         let created = data.withUnsafeMutableBytes { raw -> Bool in
             guard let context = CGContext(
                 data: raw.baseAddress,
@@ -388,16 +387,12 @@ public enum NativeImage {
         guard rect.isValid else {
             throw NativeCaptureError.failed("截图区域太小")
         }
-        let left = max(0, Int(rect.x.rounded(.down)))
-        let top = max(0, Int(rect.y.rounded(.down)))
-        let right = min(Int(image.width), Int((rect.x + rect.w).rounded(.up)))
-        let bottom = min(Int(image.height), Int((rect.y + rect.h).rounded(.up)))
-        let crop = CGRect(
-            x: left,
-            y: top,
-            width: max(1, right - left),
-            height: max(1, bottom - top)
-        )
+        let bounds = CGRect(origin: .zero, size: image.pixelSize)
+        let clipped = bounds.intersection(rect.cgRect)
+        guard !clipped.isNull, !clipped.isEmpty else {
+            throw NativeCaptureError.failed("截图区域超出图像范围")
+        }
+        let crop = clipped.integral
         guard let cropped = image.cgImage.cropping(to: crop),
               let data = pixelData(from: cropped),
               let result = RustStitcher.makeImage(
@@ -466,7 +461,7 @@ public enum NativeImage {
         return (pid: pid_t(pid), windowID: windowID)
     }
 
-    public static func activate(application pid: pid_t) {
+    @MainActor public static func activate(application pid: pid_t) {
         guard let app = NSRunningApplication(processIdentifier: pid) else { return }
         app.unhide()
         if #available(macOS 14.0, *) {
@@ -558,13 +553,18 @@ public enum NativeImage {
         Double(etch_scroll_distance_millipoints_read()) / 1_000
     }
 
+    @MainActor static func requestScrollAccessibility() -> Bool {
+        etch_request_scroll_accessibility()
+    }
+
     public static func resetScrollMonitor() {
         etch_scroll_monitor_reset()
     }
 }
 
+@MainActor
 public final class NativeOverlay {
-    public enum Action: Int32 {
+    public enum Action: Int32, Sendable {
         case cancel = 0
         case confirm = 1
         case scroll = 2
@@ -639,9 +639,15 @@ public final class NativeOverlay {
         window.makeKeyAndOrderFront(nil)
     }
 
+    #if compiler(>=6.2)
+    isolated deinit { dismiss() }
+    #else
     deinit {
-        dismiss()
+        if installed {
+            etch_overlay_dismiss(Unmanaged.passUnretained(window).toOpaque())
+        }
     }
+    #endif
 
     public func dismiss() {
         guard installed else { return }
@@ -668,20 +674,22 @@ public final class NativeOverlay {
     }
 }
 
-private final class ScrollFrameSink: @unchecked Sendable {
-    let receive: (UnsafeMutablePointer<UInt8>, Int, UInt32, UInt32) -> Void
-    let onStopped: ((Int32, String?) -> Void)?
+private final class ScrollFrameSink: Sendable {
+    let receive: @Sendable (UnsafeMutablePointer<UInt8>, Int, UInt32, UInt32) -> Void
+    let onStopped: (@MainActor @Sendable (Int32, String?) -> Void)?
 
     init(
-        receive: @escaping (UnsafeMutablePointer<UInt8>, Int, UInt32, UInt32) -> Void,
-        onStopped: ((Int32, String?) -> Void)?
+        receive: @escaping @Sendable (UnsafeMutablePointer<UInt8>, Int, UInt32, UInt32) -> Void,
+        onStopped: (@MainActor @Sendable (Int32, String?) -> Void)?
     ) {
         self.receive = receive
         self.onStopped = onStopped
     }
 }
 
-public final class NativeScrollStream {
+// Immutable owner. Native stop disables callbacks and drains the serial
+// queue before the last reference to the Swift sink can be released.
+public final class NativeScrollStream: @unchecked Sendable {
     private let handle: OpaquePointer
     private let sink: ScrollFrameSink
 
@@ -689,8 +697,8 @@ public final class NativeScrollStream {
         windowID: UInt32,
         rect: CGRect,
         fps: UInt32 = 30,
-        receive: @escaping (UnsafeMutablePointer<UInt8>, Int, UInt32, UInt32) -> Void,
-        onStopped: ((Int32, String?) -> Void)? = nil
+        receive: @escaping @Sendable (UnsafeMutablePointer<UInt8>, Int, UInt32, UInt32) -> Void,
+        onStopped: (@MainActor @Sendable (Int32, String?) -> Void)? = nil
     ) throws {
         let sink = ScrollFrameSink(receive: receive, onStopped: onStopped)
         var error: UnsafeMutablePointer<CChar>?

@@ -155,7 +155,7 @@ public final class RustStitcher {
     enum FrameMatch: Int32 {
         case unchanged = 0
         case appended = 1
-        case reanchored = 2
+        case lostOverlap = 2
         case pending = 3
     }
 
@@ -349,19 +349,15 @@ public final class RustStitcher {
         guard width > 0, height > 0 else {
             return nil
         }
-        let (pixelCount, pixelOverflow) = Int(width).multipliedReportingOverflow(by: Int(height))
-        let (expectedBytes, byteOverflow) = pixelCount.multipliedReportingOverflow(by: 4)
-        let (bytesPerRow, rowOverflow) = Int(width).multipliedReportingOverflow(by: 4)
-        guard !pixelOverflow, !byteOverflow, !rowOverflow, data.count == expectedBytes else {
-            return nil
-        }
+        guard let layout = RGBALayout(width: Int(width), height: Int(height)),
+              data.count == layout.byteCount else { return nil }
         guard let provider = CGDataProvider(data: data as CFData) else { return nil }
         guard let image = CGImage(
             width: Int(width),
             height: Int(height),
             bitsPerComponent: 8,
             bitsPerPixel: 32,
-            bytesPerRow: bytesPerRow,
+            bytesPerRow: layout.rowBytes,
             space: CGColorSpace.etchDeviceRGB,
             bitmapInfo: CGBitmapInfo.etchRGBA,
             provider: provider,

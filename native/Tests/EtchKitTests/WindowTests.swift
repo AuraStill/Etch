@@ -1,9 +1,10 @@
 import AppKit
+import os
 import XCTest
 @testable import EtchKit
 
 @MainActor
-final class WindowTests: XCTestCase {
+final class WindowTests: AppKitTestCase {
     func testEditorImageAndAnnotationSurfacesUseFlippedCoordinates() {
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         let context = CGContext(
@@ -620,7 +621,16 @@ final class WindowTests: XCTestCase {
         let expectedRect = NativeImage.appKitRect(fromQuartz: selection)
         XCTAssertTrue(border.frame.contains(expectedRect))
 
+        hud.updateNotice("失去重叠", warning: true)
+        hud.setAutoScrolling(true)
+        hud.updateNotice("自动滚动已恢复", warning: false)
+        XCTAssertTrue(allSubviews(of: panel.contentView).compactMap { $0 as? NSTextField }
+            .contains { $0.stringValue == "自动滚动已恢复" })
+        hud.updateNotice("失去重叠", warning: true)
         hud.markFinishing()
+        hud.updateNotice("已过期的进度", warning: false)
+        XCTAssertFalse(allSubviews(of: panel.contentView).compactMap { $0 as? NSTextField }
+            .contains { $0.stringValue == "失去重叠" || $0.stringValue == "已过期的进度" })
         let finishingLabels = allSubviews(of: panel.contentView)
             .compactMap { $0 as? NSTextField }
             .map(\.stringValue)
@@ -670,6 +680,33 @@ final class WindowTests: XCTestCase {
         wait(for: [finishing, completed], timeout: 2, enforceOrder: true)
     }
 
+    func testSystemStopDrainsCapturedSamplesWithoutAnotherScreenRead() throws {
+        func frame(_ start: Int) throws -> EtchImage {
+            var data = Data()
+            for row in start..<(start + 128) {
+                for _ in 0..<64 { data.append(contentsOf: [UInt8(row), 20, 40, 255]) }
+            }
+            return try XCTUnwrap(RustStitcher.makeImage(data: data, width: 64, height: 128))
+        }
+        let done = expectation(description: "sealed captured samples")
+        let session = try ScrollCaptureSession(
+            initial: frame(0), globalRect: CGRect(x: 0, y: 0, width: 64, height: 128),
+            previousPID: nil, targetWindowID: nil, progress: { _, _ in }, activity: {},
+            preview: { _, _ in }, autoScrollChanged: { _ in }, notice: { _, _ in }, ready: {},
+            completion: { result in
+                defer { done.fulfill() }
+                guard case .success(let output) = result else { return XCTFail("Expected a valid image") }
+                XCTAssertEqual(output.image.height, 178)
+                XCTAssertEqual(output.image.rgba.suffix(4).first, 177)
+                XCTAssertNil(output.warning)
+            }
+        )
+        session.queueFrame(try frame(50), fromFallback: false)
+        session.handleStreamStopped(errorCode: ScrollCaptureSession.userStoppedStreamErrorCode, message: nil)
+        session.finishFromUser(captureFinal: false)
+        wait(for: [done], timeout: 2)
+    }
+
     func testScrollSessionWarnsWhenStreamStopsUnexpectedly() throws {
         let initial = try XCTUnwrap(RustStitcher.makeImage(
             data: Data(repeating: 180, count: 64 * 64 * 4),
@@ -700,17 +737,21 @@ final class WindowTests: XCTestCase {
 
     func testStatusMenuExposesActiveScrollControlsDuringScrollCapture() {
         _ = NSApplication.shared
-        let controller = AppController()
+        let menus = AppMenus()
         let menu = NSMenu()
 
-        controller.rebuildStatusMenu(menu, scrollActive: true, captureActive: true, autoScrolling: false)
+        menus.render(menu, state: .scrolling(automatic: false))
         let activeTitles = menu.items.map(\.title)
         XCTAssertTrue(activeTitles.contains("● 正在滚动长截图"))
         XCTAssertTrue(activeTitles.contains("完成长截图"))
         XCTAssertTrue(activeTitles.contains("开启自动滚动"))
         XCTAssertTrue(activeTitles.contains("取消长截图"))
 
-        controller.rebuildStatusMenu(menu, scrollActive: false, captureActive: false, autoScrolling: false)
+        menus.render(menu, state: .finishing)
+        XCTAssertTrue(menu.items.contains { $0.title == "正在整理长截图…" })
+        XCTAssertFalse(menu.items.contains { $0.title == "取消长截图" || $0.title == "停止自动滚动" })
+
+        menus.render(menu, state: .idle)
         let idleTitles = menu.items.map(\.title)
         XCTAssertTrue(idleTitles.contains("滚动长截图"))
         XCTAssertFalse(idleTitles.contains("完成长截图"))
@@ -854,17 +895,16 @@ final class WindowTests: XCTestCase {
         let finished = expectation(description: "second selection was cropped")
         let firstGate = DispatchSemaphore(value: 0)
         let secondGate = DispatchSemaphore(value: 0)
-        let lock = NSLock()
-        var starts = 0
+        let starts = OSAllocatedUnfairLock(initialState: 0)
         let coordinator = CaptureCoordinator(
             ensurePermission: { true },
             displayUnderMouse: { .init(appKitFrame: appKitFrame, quartzFrame: quartzFrame) }
         ) { rect, _ in
             XCTAssertEqual(rect, quartzFrame)
-            lock.lock()
-            starts += 1
-            let index = starts
-            lock.unlock()
+            let index = starts.withLock { count in
+                count += 1
+                return count
+            }
             if index == 1 {
                 firstStarted.fulfill()
                 _ = firstGate.wait(timeout: .now() + 2)

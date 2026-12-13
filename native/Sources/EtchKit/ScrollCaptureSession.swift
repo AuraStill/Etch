@@ -1,5 +1,4 @@
 import AppKit
-import ApplicationServices
 import Foundation
 
 enum ScrollCaptureSamplingStrategy: Equatable {
@@ -18,13 +17,15 @@ struct ScrollCaptureQueuedFrame {
 struct ScrollFrameBuffer {
     private var samples: [ScrollCaptureQueuedFrame] = []
 
+    var count: Int { samples.count }
+
+    // The producer has already filtered unchanged signatures. Even two
+    // consecutive display refreshes can span more than one viewport.
     mutating func observe(_ frame: ScrollCaptureQueuedFrame) {
-        if let last = samples.last, frame.receivedAt.timeIntervalSince(last.receivedAt) < 0.045 {
-            return
-        }
         let capacity = min(6, 32 * 1024 * 1024 / max(1, frame.image.rgba.count))
-        guard capacity >= 2 else { return }
-        if samples.count == capacity {
+        guard capacity > 0 else { return }
+        if samples.count >= capacity {
+            if capacity == 1 { return }
             samples = samples.enumerated().compactMap { $0.offset.isMultiple(of: 2) ? $0.element : nil }
         }
         samples.append(frame)
@@ -59,7 +60,8 @@ struct ScrollCaptureCompletionStability {
 /// 线程模型：
 /// - 主线程：定时器驱动、自动滚动事件投递、UI 进度与预览回调；
 /// - `worker` 串行队列：独占调用 `RustStitcher` 与 `ScrollCaptureVisionAlignment`；
-/// - `stateLock`：仅保护跨线程共享的帧计数、滚动位移与状态标志，严禁持锁触发外部回调。
+/// - `pipeline.lock` 保护共享帧队列、计数、滚动位移与状态标志，持锁时不触发外部回调。
+@MainActor
 final class ScrollCaptureSession {
     private enum AutoScrollPhase {
         case idle
@@ -68,20 +70,20 @@ final class ScrollCaptureSession {
         case waitingForCommit
     }
 
-    static let primaryStrategy: ScrollCaptureSamplingStrategy = .screenCaptureKitStream
-    static let minimumComfortableHeight: CGFloat = 320
-    static let userStoppedStreamErrorCode: Int32 = -3817
+    nonisolated static let primaryStrategy: ScrollCaptureSamplingStrategy = .screenCaptureKitStream
+    nonisolated static let minimumComfortableHeight: CGFloat = 320
+    nonisolated static let userStoppedStreamErrorCode: Int32 = -3817
     private static let autoScrollWheelDelta: Int32 = -8
     private static let autoScrollTickInterval: TimeInterval = 0.016
     private static let autoScrollSettleDelay: TimeInterval = 0.36
     private static let autoScrollNoContentLimit = 10
-    private static let finalFrameCaptureTimeout: TimeInterval = 0.8
+    nonisolated private static let finalFrameCaptureTimeout: TimeInterval = 0.8
 
-    static func shouldStartFallback(streamStalled: Bool) -> Bool {
+    nonisolated static func shouldStartFallback(streamStalled: Bool) -> Bool {
         streamStalled
     }
 
-    static func resolvedWarning(
+    nonisolated static func resolvedWarning(
         initial: String?,
         matchedFrames: UInt32,
         resynchronizations: UInt32,
@@ -92,12 +94,12 @@ final class ScrollCaptureSession {
             return "未能找到可重叠的滚动帧，已保留可用画面。请以适中速度连续滚动后重试。"
         }
         if resynchronizations > 0 {
-            return "检测到快速滚动跳跃，长图已自动恢复；跳跃区间的内容可能缺失，建议以适中速度连续滚动。"
+            return "滚动距离过大，已保留最后能连续拼接的画面。末尾内容可能缺失。"
         }
         return nil
     }
 
-    static func shouldCaptureFinalFrame(
+    nonisolated static func shouldCaptureFinalFrame(
         matchedFrames: Int,
         streamFrames: Int,
         fallbackFrames: Int,
@@ -108,7 +110,7 @@ final class ScrollCaptureSession {
             commitInFlight || hasQueuedFrame
     }
 
-    static func unresolvedMotionWarning(
+    nonisolated static func unresolvedMotionWarning(
         scrollEvents: Int,
         observedMotionFrames: Int
     ) -> String {
@@ -131,50 +133,25 @@ final class ScrollCaptureSession {
     private let finishing: () -> Void
     private let completion: (Result<CaptureOutput, Error>) -> Void
     private let worker = DispatchQueue(label: "com.etch.scroll.worker")
-    private let stateLock = NSLock()
+    private let pipeline = Pipeline()
 
-    private var stitcher: RustStitcher?
     private var stream: NativeScrollStream?
     private var timer: Timer?
     private var streamStarting = false
-    private var matchedFrames = 0
-    private var lastScrollCount: UInt64 = 0
+    private var nextStreamAttempt = Date.distantPast
     private var lastScrollAt: Date?
     private var startedAt = Date()
     private var lastProbeAt = Date.distantPast
     private var probeBaseline: UInt64?
     private var probeInFlight = false
-    private var finished = false
-    private var pendingFrames = 0
-    private var framesReceived = 0
-    private var normalizedFrames = 0
-    private var lastFrameReceivedAt: Date?
-    private var lastStreamFrameAt: Date?
     private let debugFramesEnabled = ProcessInfo.processInfo.environment["ETCH_SCROLL_DEBUG"] == "1"
-    private var latestFrameSequence: UInt64 = 0
-    private var latestQueuedFrame: ScrollCaptureQueuedFrame?
-    private var frameBuffer = ScrollFrameBuffer()
-    private var automaticStepsPosted = 0
     private var lastCommittedFrameSequence: UInt64 = 0
     private var lastSubmittedSignature: UInt64?
-    private var lastCommittedFrame: EtchImage?
     private var commitInFlight = false
     private var lastCommitAt = Date.distantPast
-    private var debugFirstCommitFrame: EtchImage?
-    private var debugLastCommitFrame: EtchImage?
-    private var lastFrameSignature: UInt64?
-    private var observedFrameMotion = false
-    private var stableFrameCount = 0
-    private var motionFramesObserved = 0
-    private var streamStartAttempts = 0
-    private var streamStartFailures = 0
-    private var streamStartError: String?
     private var samplingReady = false
     private var fallbackTimer: Timer?
     private var fallbackCaptureInFlight = false
-    private var fallbackFramesCaptured = 0
-    private var fallbackCaptureAttempts = 0
-    private var matchedEvents: [String] = []
     private var scrollDistanceBaseline: Double = 0
     private var pendingExpectedDeltaPixels: Int32 = 0
     private var pendingScrollPoints: Double = 0
@@ -185,8 +162,6 @@ final class ScrollCaptureSession {
     private var reportedAcceptedFrames = -1
     private var reportedFallbackFrames = -1
     private var reportedSamplingFailure = false
-    private var outputLimitReached = false
-    private var lastPreviewAt = Date.distantPast
     private var autoScrolling = false
     private var autoScrollPhase: AutoScrollPhase = .idle
     private var autoScrollTimer: Timer?
@@ -197,6 +172,46 @@ final class ScrollCaptureSession {
     private var autoScrollStepStartedAt = Date.distantPast
     private var autoScrollPausedOutsideSelection = false
     private var autoScrollHasPositionedPointer = false
+
+    private var autoTicksRemaining = 0
+    private var selfTestTicksRemaining = 0
+
+    // Only this mailbox crosses the main actor / sample queue / worker
+    // boundary. UI callbacks, timers and scheduling decisions remain isolated.
+    // The worker alone accesses the stitcher and last committed image after
+    // initialization. Frame handoff and counters use lock. Diagnostic fields
+    // are read after finish seals the session and stops its timers.
+    private final class Pipeline: @unchecked Sendable {
+        let lock = NSLock()
+        var stitcher: RustStitcher?
+        var matchedFrames = 0
+        var lastScrollCount: UInt64 = 0
+        var finished = false
+        var pendingFrames = 0
+        var framesReceived = 0
+        var normalizedFrames = 0
+        var lastFrameReceivedAt: Date?
+        var lastStreamFrameAt: Date?
+        var latestFrameSequence: UInt64 = 0
+        var latestQueuedFrame: ScrollCaptureQueuedFrame?
+        var frameBuffer = ScrollFrameBuffer()
+        var automaticStepsPosted = 0
+        var lastCommittedFrame: EtchImage?
+        var debugFirstCommitFrame: EtchImage?
+        var debugLastCommitFrame: EtchImage?
+        var lastFrameSignature: UInt64?
+        var observedFrameMotion = false
+        var stableFrameCount = 0
+        var motionFramesObserved = 0
+        var streamStartAttempts = 0
+        var streamStartFailures = 0
+        var streamStartError: String?
+        var fallbackFramesCaptured = 0
+        var fallbackCaptureAttempts = 0
+        var matchedEvents: [String] = []
+        var outputLimitReached = false
+        var lastPreviewAt = Date.distantPast
+    }
 
     init(
         initial: EtchImage,
@@ -225,9 +240,26 @@ final class ScrollCaptureSession {
         self.finishing = finishing
         self.completion = completion
         let stitcher = try RustStitcher(image: initial)
-        self.stitcher = stitcher
-        outputLimitReached = stitcher.reachedOutputLimit
-        lastCommittedFrame = initial
+        pipeline.stitcher = stitcher
+        pipeline.outputLimitReached = stitcher.reachedOutputLimit
+        pipeline.lastCommittedFrame = initial
+        pipeline.lastFrameSignature = NativeImage.signature(of: initial)
+    }
+
+    // Scheduled and fired exclusively on the main run loop. Keep the
+    // countdown and the session on that actor, including timer invalidation.
+    @discardableResult
+    private func repeatingTimer(
+        withTimeInterval interval: TimeInterval,
+        tick: @escaping @MainActor @Sendable (ScrollCaptureSession) -> Bool
+    ) -> Timer {
+        Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] timer in
+            let keepRunning = MainActor.assumeIsolated {
+                guard let self, !self.pipeline.finished else { return false }
+                return tick(self)
+            }
+            if !keepRunning { timer.invalidate() }
+        }
     }
 
     private func notice(_ message: String, warning: Bool = false) {
@@ -237,7 +269,7 @@ final class ScrollCaptureSession {
     func start() {
         _ = NativeImage.startScrollMonitor(within: globalRect)
         NativeImage.resetScrollMonitor()
-        lastScrollCount = NativeImage.scrollEventCount()
+        pipeline.lastScrollCount = NativeImage.scrollEventCount()
         scrollDistanceBaseline = NativeImage.scrollDistancePoints()
         // Keep the frozen overlay interactive while ScreenCaptureKit starts.
         // Removing it only after the stream is ready prevents an immediate
@@ -246,16 +278,8 @@ final class ScrollCaptureSession {
     }
 
     private func markSamplingReady(useFallback: Bool) {
-        guard !finished, !samplingReady else { return }
+        guard !pipeline.finished, !samplingReady else { return }
         samplingReady = true
-        // A nonactivating overlay keeps the target active. Hiding Etch lets
-        // macOS restore that application without a second activation that can
-        // minimize windows under Stage Manager.
-        NSApplication.shared.hide(nil)
-        NativeImage.moveCursor(to: CGPoint(
-            x: globalRect.midX,
-            y: globalRect.midY
-        ))
         if useFallback {
             startFallbackSampler()
         }
@@ -268,6 +292,7 @@ final class ScrollCaptureSession {
     }
 
     private func waitForTargetApplication(_ pid: pid_t?, attemptsRemaining: Int) {
+        guard !pipeline.finished else { return }
         let active = pid.flatMap {
             NSRunningApplication(processIdentifier: $0)?.isActive
         } ?? true
@@ -295,21 +320,21 @@ final class ScrollCaptureSession {
     }
 
     private func beginSampling() {
-        guard !finished else { return }
+        guard !pipeline.finished else { return }
         startedAt = Date()
-        startStream()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-            guard let self, !self.finished else { return }
-            self.stateLock.lock()
-            let hasStreamFrames = self.framesReceived > 0
-            self.stateLock.unlock()
+            guard let self, !self.pipeline.finished else { return }
+            self.pipeline.lock.lock()
+            let hasStreamFrames = self.pipeline.framesReceived > 0
+            self.pipeline.lock.unlock()
             if !hasStreamFrames {
                 self.startFallbackSampler()
             }
         }
 
-        timer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
-            self?.checkStop()
+        timer = repeatingTimer(withTimeInterval: 0.05) { session in
+            session.checkStop()
+            return true
         }
 
         if ProcessInfo.processInfo.environment["ETCH_SCROLL_SELFTEST"] == "1" {
@@ -320,7 +345,7 @@ final class ScrollCaptureSession {
     }
 
     private func runScrollSelfTest() {
-        guard !finished else { return }
+        guard !pipeline.finished else { return }
         let point = CGPoint(x: globalRect.midX, y: globalRect.midY)
         if let source = CGEventSource(stateID: .combinedSessionState) {
             CGWarpMouseCursorPosition(point)
@@ -337,17 +362,11 @@ final class ScrollCaptureSession {
                 mouseButton: .left
             )?.post(tap: .cgSessionEventTap)
         }
-        var remaining = 48
-        Timer.scheduledTimer(withTimeInterval: 0.018, repeats: true) { [weak self] timer in
-            guard let self, !self.finished else {
-                timer.invalidate()
-                return
-            }
-            self.postScrollSelfTestTick(at: point)
-            remaining -= 1
-            if remaining == 0 {
-                timer.invalidate()
-            }
+        selfTestTicksRemaining = 48
+        repeatingTimer(withTimeInterval: 0.018) { session in
+            session.postScrollSelfTestTick(at: point)
+            session.selfTestTicksRemaining -= 1
+            return session.selfTestTicksRemaining > 0
         }
     }
 
@@ -368,11 +387,13 @@ final class ScrollCaptureSession {
     }
 
     private func startStream() {
-        guard !finished, stream == nil, !streamStarting else { return }
+        guard !pipeline.finished, stream == nil, !streamStarting, Date() >= nextStreamAttempt else { return }
         streamStarting = true
-        stateLock.lock()
-        streamStartAttempts += 1
-        stateLock.unlock()
+        nextStreamAttempt = Date().addingTimeInterval(1.5)
+        pipeline.lock.lock()
+        pipeline.streamStartAttempts += 1
+        let attempt = pipeline.streamStartAttempts
+        pipeline.lock.unlock()
         let rect = globalRect
         let windowID = targetWindowID ?? 0
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -393,33 +414,32 @@ final class ScrollCaptureSession {
                         height: height
                     )
                 } onStopped: { [weak self] errorCode, message in
-                    self?.handleStreamStopped(errorCode: errorCode, message: message)
+                    guard let self, self.pipeline.streamStartAttempts == attempt else { return }
+                    self.handleStreamStopped(errorCode: errorCode, message: message)
                 }
             }
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
+                // A stop delegate may arrive before the start completion.
+                guard let self, !self.pipeline.finished, self.streamStarting,
+                      self.pipeline.streamStartAttempts == attempt else { return }
                 self.streamStarting = false
                 switch result {
                 case .success(let stream):
-                    self.stateLock.lock()
-                    self.streamStartError = nil
-                    self.stateLock.unlock()
-                    if self.finished {
-                        _ = stream
-                    } else {
-                        self.stream = stream
-                    }
+                    self.pipeline.lock.lock()
+                    self.pipeline.streamStartError = nil
+                    self.pipeline.lock.unlock()
+                    self.stream = stream
                     self.markSamplingReady(useFallback: false)
                 case .failure(let error):
-                    self.stateLock.lock()
-                    self.streamStartFailures += 1
-                    self.streamStartError = error.localizedDescription
-                    self.stateLock.unlock()
+                    self.pipeline.lock.lock()
+                    self.pipeline.streamStartFailures += 1
+                    self.pipeline.streamStartError = error.localizedDescription
+                    self.pipeline.lock.unlock()
                     // Signature probing and bounded single-frame capture remain
                     // available when a display or permission race prevents a
                     // stream from starting.
                     self.markSamplingReady(useFallback: true)
-                    if !self.finished {
+                    if !self.pipeline.finished {
                         self.notice("连续采集暂不可用，正在尝试兼容采集。")
                     }
                 }
@@ -427,7 +447,7 @@ final class ScrollCaptureSession {
         }
     }
 
-    private func receiveStreamFrame(
+    nonisolated private func receiveStreamFrame(
         pixels: UnsafeMutablePointer<UInt8>,
         length: Int,
         width: UInt32,
@@ -448,7 +468,7 @@ final class ScrollCaptureSession {
         queueFrame(image, fromFallback: false)
     }
 
-    private func queueFrame(_ image: EtchImage, fromFallback: Bool) {
+    nonisolated func queueFrame(_ image: EtchImage, fromFallback: Bool) {
         let needsNormalization =
             image.width != initial.width || image.height != initial.height
         let image = NativeImage.resized(
@@ -461,63 +481,63 @@ final class ScrollCaptureSession {
             return
         }
         let signature = NativeImage.signature(of: image)
-        stateLock.lock()
+        pipeline.lock.lock()
         let now = Date()
-        guard !finished, !fromFallback || lastStreamFrameAt.map({ now.timeIntervalSince($0) >= 0.45 }) != false else {
-            stateLock.unlock()
+        guard !pipeline.finished, !fromFallback || pipeline.lastStreamFrameAt.map({ now.timeIntervalSince($0) >= 0.45 }) != false else {
+            pipeline.lock.unlock()
             return
         }
-        if !fromFallback { lastStreamFrameAt = now }
-        let changed = signature != lastFrameSignature
-        if let lastFrameSignature {
+        if !fromFallback { pipeline.lastStreamFrameAt = now }
+        let changed = signature != pipeline.lastFrameSignature
+        if let lastFrameSignature = pipeline.lastFrameSignature {
             if signature == lastFrameSignature {
-                stableFrameCount += 1
+                pipeline.stableFrameCount += 1
             } else {
-                observedFrameMotion = true
-                stableFrameCount = 0
-                motionFramesObserved += 1
+                pipeline.observedFrameMotion = true
+                pipeline.stableFrameCount = 0
+                pipeline.motionFramesObserved += 1
             }
         }
-        lastFrameSignature = signature
-        latestFrameSequence &+= 1
+        pipeline.lastFrameSignature = signature
+        pipeline.latestFrameSequence &+= 1
         let frame = ScrollCaptureQueuedFrame(
             image: image,
-            sequence: latestFrameSequence,
+            sequence: pipeline.latestFrameSequence,
             receivedAt: Date()
         )
-        if changed { frameBuffer.observe(frame) }
-        latestQueuedFrame = frame
-        lastFrameReceivedAt = frame.receivedAt
-        framesReceived += fromFallback ? 0 : 1
+        if changed { pipeline.frameBuffer.observe(frame) }
+        pipeline.latestQueuedFrame = frame
+        pipeline.lastFrameReceivedAt = frame.receivedAt
+        pipeline.framesReceived += fromFallback ? 0 : 1
         if needsNormalization {
-            normalizedFrames += 1
+            pipeline.normalizedFrames += 1
         }
         if fromFallback {
-            fallbackFramesCaptured += 1
+            pipeline.fallbackFramesCaptured += 1
         }
-        pendingFrames = 1
-        stateLock.unlock()
+        pipeline.pendingFrames = 1
+        pipeline.lock.unlock()
     }
 
     private func commitQueuedFrameIfReady(now: Date) {
-        stateLock.lock()
-        guard !finished,
-              let frame = latestQueuedFrame,
+        pipeline.lock.lock()
+        guard !pipeline.finished,
+              let frame = pipeline.latestQueuedFrame,
               frame.sequence > lastCommittedFrameSequence
         else {
-            pendingFrames = commitInFlight ? 1 : 0
-            stateLock.unlock()
+            pipeline.pendingFrames = commitInFlight ? 1 : 0
+            pipeline.lock.unlock()
             return
         }
         // ScreenCaptureKit can stop emitting samples while the page is still.
-        let settled = stableFrameCount >= 2 || now.timeIntervalSince(frame.receivedAt) >= 0.10
+        let settled = pipeline.stableFrameCount >= 2 || now.timeIntervalSince(frame.receivedAt) >= 0.10
         if autoScrolling {
             guard autoScrollPhase == .settling,
                   now >= autoScrollSettleDeadline,
                   settled,
                   frame.receivedAt >= autoScrollStepStartedAt
             else {
-                stateLock.unlock()
+                pipeline.lock.unlock()
                 return
             }
         }
@@ -526,56 +546,57 @@ final class ScrollCaptureSession {
         let wheelReason = ScrollCaptureCommitPolicy.reason(
             pendingPoints: pendingScrollPoints,
             idleDuration: idleDuration,
-            hasAcceptedFrame: matchedFrames > 0,
+            hasAcceptedFrame: pipeline.matchedFrames > 0,
             hasQueuedFrame: true,
             commitInFlight: commitInFlight,
             sinceLastCommit: now.timeIntervalSince(lastCommitAt)
         )
         let motionReason = ScrollCaptureCommitPolicy.motionReason(
-            observedMotion: observedFrameMotion,
-            stableFrameCount: settled ? max(stableFrameCount, ScrollCaptureCommitPolicy.settledFrameCount) : stableFrameCount,
+            observedMotion: pipeline.observedFrameMotion,
+            bufferedChanges: pipeline.frameBuffer.count,
+            stableFrameCount: settled ? max(pipeline.stableFrameCount, ScrollCaptureCommitPolicy.settledFrameCount) : pipeline.stableFrameCount,
             idleDuration: idleDuration,
-            hasAcceptedFrame: matchedFrames > 0,
+            hasAcceptedFrame: pipeline.matchedFrames > 0,
             hasQueuedFrame: true,
             commitInFlight: commitInFlight,
             sinceLastCommit: now.timeIntervalSince(lastCommitAt)
         )
         guard !commitInFlight, autoScrolling || wheelReason != nil || motionReason != nil else {
-            stateLock.unlock()
+            pipeline.lock.unlock()
             return
         }
 
-        if lastFrameSignature == lastSubmittedSignature, !autoScrolling, !observedFrameMotion {
+        if pipeline.lastFrameSignature == lastSubmittedSignature, !autoScrolling, !pipeline.observedFrameMotion {
             lastCommittedFrameSequence = frame.sequence
-            stateLock.unlock()
+            pipeline.lock.unlock()
             return
         }
-        let viewportChanged = lastSubmittedSignature != lastFrameSignature && observedFrameMotion
-        let batch = frameBuffer.drain(through: frame)
-        lastSubmittedSignature = lastFrameSignature
+        let viewportChanged = lastSubmittedSignature != pipeline.lastFrameSignature && pipeline.observedFrameMotion
+        let batch = pipeline.frameBuffer.drain(through: frame)
+        lastSubmittedSignature = pipeline.lastFrameSignature
         let expected = directionReversed
             ? 0
             : pendingExpectedDeltaPixels
         pendingExpectedDeltaPixels = 0
         pendingScrollPoints = 0
-        observedFrameMotion = false
-        stableFrameCount = 0
+        pipeline.observedFrameMotion = false
+        pipeline.stableFrameCount = 0
         lastCommittedFrameSequence = frame.sequence
         commitInFlight = true
         lastCommitAt = now
         if autoScrolling {
             autoScrollPhase = .waitingForCommit
-            autoScrollCommitBaseline = matchedFrames
+            autoScrollCommitBaseline = pipeline.matchedFrames
         }
         if debugFramesEnabled {
-            if debugFirstCommitFrame == nil { debugFirstCommitFrame = frame.image }
-            debugLastCommitFrame = frame.image
+            if pipeline.debugFirstCommitFrame == nil { pipeline.debugFirstCommitFrame = frame.image }
+            pipeline.debugLastCommitFrame = frame.image
         }
-        stateLock.unlock()
+        pipeline.lock.unlock()
 
         worker.async { [weak self] in
             guard let self else { return }
-            guard let stitcher = self.stitcher else {
+            guard let stitcher = self.pipeline.stitcher else {
                 DispatchQueue.main.async { [weak self] in
                     self?.finishQueuedCommit()
                 }
@@ -594,7 +615,7 @@ final class ScrollCaptureSession {
                         expected: delta == 0 ? nil : abs(Int(delta))
                     )
                     verified = verified || result == .pending || result == .appended
-                    lostOverlap = lostOverlap || result == .reanchored
+                    lostOverlap = lostOverlap || result == .lostOverlap
                 }
                 let pause = lostOverlap || (viewportChanged && !verified)
                 DispatchQueue.main.async { [weak self] in
@@ -609,32 +630,38 @@ final class ScrollCaptureSession {
     }
 
     @discardableResult
-    private func appendFrameWithRecovery(
+    nonisolated private func appendFrameWithRecovery(
         _ frame: EtchImage,
         to stitcher: RustStitcher,
         expected: Int?
     ) throws -> RustStitcher.FrameMatch {
         defer {
             if stitcher.reachedOutputLimit {
-                stateLock.lock()
-                outputLimitReached = true
-                stateLock.unlock()
+                pipeline.lock.lock()
+                pipeline.outputLimitReached = true
+                pipeline.lock.unlock()
             }
         }
+        // A stationary fallback source can repeatedly send the very same
+        // viewport. Avoid the FFI copy and three Vision registrations.
+        if pipeline.lastCommittedFrame?.rgba == frame.rgba { return .unchanged }
         switch try stitcher.matchFrame(frame) {
         case .appended:
             recordMatchedFrame(stitcher, committedFrame: frame)
             return .appended
-        case .reanchored:
-            recordResynchronizedFrame(frame, visionDelta: nil)
-            return .reanchored
+        case .lostOverlap:
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.pipeline.finished else { return }
+                self.notice("滚动距离过大，请向上滚回预览末尾，再慢慢向下滚动。", warning: true)
+            }
+            return .lostOverlap
         case .pending:
             // The next frame or Done commits this verified overlap.
             return .pending
         case .unchanged:
             break
         }
-        guard !stitcher.reachedOutputLimit, let previous = lastCommittedFrame,
+        guard !stitcher.reachedOutputLimit, let previous = pipeline.lastCommittedFrame,
               let visionDelta = ScrollCaptureVisionAlignment.verticalDelta(
                   previous: previous.cgImage,
                   current: frame.cgImage,
@@ -653,13 +680,13 @@ final class ScrollCaptureSession {
     }
 
     private func finishQueuedCommit(pauseForOverlap: Bool = false) {
-        stateLock.lock()
+        pipeline.lock.lock()
         commitInFlight = false
-        pendingFrames = latestQueuedFrame == nil ? 0 : 1
+        pipeline.pendingFrames = pipeline.latestQueuedFrame == nil ? 0 : 1
         let automaticStepAdvanced = autoScrolling &&
             autoScrollPhase == .waitingForCommit &&
-            matchedFrames > autoScrollCommitBaseline
-        stateLock.unlock()
+            pipeline.matchedFrames > autoScrollCommitBaseline
+        pipeline.lock.unlock()
         if autoScrolling, autoScrollPhase == .waitingForCommit {
             if pauseForOverlap {
                 stopAutoScrolling(notify: true)
@@ -671,14 +698,14 @@ final class ScrollCaptureSession {
     }
 
     private func checkStop() {
-        guard !finished else { return }
+        guard !pipeline.finished else { return }
         let now = Date()
         let scrollCount = NativeImage.scrollEventCount()
         let scrollDistance = NativeImage.scrollDistancePoints()
         let scale = max(1, Double(initial.width) / max(1, globalRect.width))
-        stateLock.lock()
-        if scrollCount != lastScrollCount {
-            lastScrollCount = scrollCount
+        pipeline.lock.lock()
+        if scrollCount != pipeline.lastScrollCount {
+            pipeline.lastScrollCount = scrollCount
             lastScrollAt = now
         }
         let distanceDelta = scrollDistance - scrollDistanceBaseline
@@ -708,14 +735,14 @@ final class ScrollCaptureSession {
             lastScrollAt = now
             warnedAboutUnmatchedScroll = false
         }
-        let matched = matchedFrames
+        let matched = pipeline.matchedFrames
         let scrollDate = lastScrollAt
-        let streamFrames = framesReceived
-        let frameDate = lastStreamFrameAt
-        let fallbackFrames = fallbackFramesCaptured
-        let observedMotion = motionFramesObserved
-        let hitLimit = outputLimitReached
-        stateLock.unlock()
+        let streamFrames = pipeline.framesReceived
+        let frameDate = pipeline.lastStreamFrameAt
+        let fallbackFrames = pipeline.fallbackFramesCaptured
+        let observedMotion = pipeline.motionFramesObserved
+        let hitLimit = pipeline.outputLimitReached
+        pipeline.lock.unlock()
         if reversedNotice {
             notice("检测到反向滚动，请保持同一方向；当前画面会继续保留")
         }
@@ -754,7 +781,7 @@ final class ScrollCaptureSession {
         if Self.shouldStartFallback(streamStalled: streamStalled),
            fallbackTimer == nil {
             startFallbackSampler()
-        } else if streamFrames > 0, let frameDate,
+        } else if stream != nil, streamFrames > 0, let frameDate,
                   !recentlyScrolled || now.timeIntervalSince(frameDate) < 0.12 {
             stopFallbackSampler()
         }
@@ -766,7 +793,7 @@ final class ScrollCaptureSession {
                 warning: "长截图达到容量上限，已保留当前结果。"
             )), captureFinal: false)
         } else if streamFrames == 0, fallbackFrames == 0,
-                  fallbackCaptureAttempts >= 3, !reportedSamplingFailure {
+                  pipeline.fallbackCaptureAttempts >= 3, !reportedSamplingFailure {
             reportedSamplingFailure = true
             notice("暂时无法采集目标窗口。点按完成可保留首帧。", warning: true)
         } else if matched == 0,
@@ -780,15 +807,15 @@ final class ScrollCaptureSession {
     }
 
     private func probeForMotion() {
-        guard !finished, stream == nil, !probeInFlight else { return }
+        guard !pipeline.finished, stream == nil, !probeInFlight else { return }
         probeInFlight = true
         lastProbeAt = Date()
         let rect = globalRect
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let signature = try? NativeImage.captureSignature(rect: rect)
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                guard !self.finished, self.stream == nil, let signature else {
+                guard !self.pipeline.finished, self.stream == nil, let signature else {
                     self.probeInFlight = false
                     return
                 }
@@ -804,21 +831,19 @@ final class ScrollCaptureSession {
     }
 
     private func startFallbackSampler() {
-        guard !finished, fallbackTimer == nil else { return }
+        guard !pipeline.finished, fallbackTimer == nil else { return }
         if stream != nil {
-            stateLock.lock()
-            let lastFrame = lastFrameReceivedAt
-            stateLock.unlock()
+            pipeline.lock.lock()
+            let lastFrame = pipeline.lastFrameReceivedAt
+            pipeline.lock.unlock()
             if let lastFrame,
                Date().timeIntervalSince(lastFrame) < 0.2 {
                 return
             }
         }
-        fallbackTimer = Timer.scheduledTimer(
-            withTimeInterval: 1.0 / 30.0,
-            repeats: true
-        ) { [weak self] _ in
-            self?.captureFallbackFrame()
+        fallbackTimer = repeatingTimer(withTimeInterval: 1.0 / 30.0) { session in
+            session.captureFallbackFrame()
+            return true
         }
         captureFallbackFrame()
     }
@@ -829,9 +854,9 @@ final class ScrollCaptureSession {
     }
 
     private func captureFallbackFrame() {
-        guard !finished, !fallbackCaptureInFlight else { return }
+        guard !pipeline.finished, !fallbackCaptureInFlight else { return }
         fallbackCaptureInFlight = true
-        fallbackCaptureAttempts += 1
+        pipeline.fallbackCaptureAttempts += 1
         let rect = globalRect
         let windowID = targetWindowID
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -853,105 +878,84 @@ final class ScrollCaptureSession {
         }
     }
 
-    private func recordMatchedFrame(
+    nonisolated private func recordMatchedFrame(
         _ stitcher: RustStitcher,
         committedFrame: EtchImage,
         visionDelta: Int? = nil
     ) {
         let match = stitcher.lastMatch
-        stateLock.lock()
-        matchedFrames += 1
-        lastCommittedFrame = committedFrame
+        let committedCount = Int(stitcher.matchedFrameCount)
+        pipeline.lock.lock()
+        pipeline.matchedFrames = committedCount
+        pipeline.lastCommittedFrame = committedFrame
         if let match {
-            matchedEvents.append(String(
+            pipeline.matchedEvents.append(String(
                 format: "delta=%u score=%.4f vision=%@",
                 match.delta,
                 match.score,
                 visionDelta.map(String.init) ?? "none"
             ))
-            if matchedEvents.count > 40 {
-                matchedEvents.removeFirst(matchedEvents.count - 40)
+            if pipeline.matchedEvents.count > 40 {
+                pipeline.matchedEvents.removeFirst(pipeline.matchedEvents.count - 40)
             }
         }
-        stateLock.unlock()
+        pipeline.lock.unlock()
         publishPreviewIfNeeded(stitcher)
     }
 
-    private func recordResynchronizedFrame(
-        _ frame: EtchImage,
-        visionDelta: Int?
-    ) {
-        stateLock.lock()
-        lastCommittedFrame = frame
-        let hasMatchedFrames = matchedFrames > 0
-        matchedEvents.append(String(
-            format: "resync vision=%@",
-            visionDelta.map(String.init) ?? "none"
-        ))
-        if matchedEvents.count > 40 {
-            matchedEvents.removeFirst(matchedEvents.count - 40)
-        }
-        stateLock.unlock()
-        if hasMatchedFrames {
-            DispatchQueue.main.async { [weak self] in
-                guard let self, !self.finished else { return }
-                self.notice("检测到滚动跳跃，部分内容可能缺失。", warning: true)
-            }
-        }
-    }
-
-    private func publishPreviewIfNeeded(_ stitcher: RustStitcher) {
+    nonisolated private func publishPreviewIfNeeded(_ stitcher: RustStitcher) {
         let now = Date()
-        stateLock.lock()
-        guard now.timeIntervalSince(lastPreviewAt) >= 0.12 else {
-            stateLock.unlock()
+        pipeline.lock.lock()
+        guard now.timeIntervalSince(pipeline.lastPreviewAt) >= 0.12 else {
+            pipeline.lock.unlock()
             return
         }
-        lastPreviewAt = now
-        stateLock.unlock()
+        pipeline.lastPreviewAt = now
+        pipeline.lock.unlock()
         guard let image = try? stitcher.preview(maxWidth: 440, maxHeight: 720) else {
             return
         }
         let outputHeight = stitcher.outputHeight
         DispatchQueue.main.async { [weak self] in
-            guard let self, !self.finished else { return }
+            guard let self, !self.pipeline.finished else { return }
             self.preview(image, outputHeight)
         }
     }
 
     func cancel() {
         stopAutoScrolling(notify: false)
-        stateLock.lock()
-        if finished {
-            stateLock.unlock()
+        pipeline.lock.lock()
+        if pipeline.finished {
+            pipeline.lock.unlock()
             return
         }
-        finished = true
-        stateLock.unlock()
+        pipeline.finished = true
+        pipeline.latestQueuedFrame = nil
+        pipeline.frameBuffer = ScrollFrameBuffer()
+        pipeline.lock.unlock()
         timer?.invalidate()
         timer = nil
         stopFallbackSampler()
         stream = nil
-        latestQueuedFrame = nil
         NativeImage.stopScrollMonitor()
     }
 
-    static func autoScrollStepPoints(regionHeight: CGFloat) -> CGFloat {
+    nonisolated static func autoScrollStepPoints(regionHeight: CGFloat) -> CGFloat {
         let height = max(1, regionHeight)
         let standard = min(120, max(16, height * 0.12))
         return min(standard, max(1, height * 0.35))
     }
 
     func toggleAutoScroll() {
-        guard !finished else { return }
+        guard !pipeline.finished else { return }
         if autoScrolling {
             stopAutoScrolling(notify: true)
             notice("自动滚动已暂停，可继续手动滚动")
             return
         }
-        stateLock.lock()
-        let hasCapturedFrame = framesReceived > 0 || fallbackFramesCaptured > 0
-        stateLock.unlock()
+        pipeline.lock.lock()
+        let hasCapturedFrame = pipeline.framesReceived > 0 || pipeline.fallbackFramesCaptured > 0
+        pipeline.lock.unlock()
         guard hasCapturedFrame else {
             notice("正在等待首帧，请稍后再试")
             return
@@ -967,34 +971,41 @@ final class ScrollCaptureSession {
     }
 
     func handleStreamStopped(errorCode: Int32, message: String?) {
-        guard !finished else { return }
-        stateLock.lock()
-        streamStartError = message ?? "SCStream stopped (\(errorCode))"
-        stateLock.unlock()
+        guard !pipeline.finished else { return }
+        pipeline.lock.lock()
+        pipeline.streamStartError = message ?? "SCStream stopped (\(errorCode))"
+        pipeline.lastStreamFrameAt = nil
+        pipeline.lock.unlock()
+        let stoppedDuringStartup = streamStarting
+        streamStarting = false
         stream = nil
         if errorCode == Self.userStoppedStreamErrorCode {
             finishFromUser(captureFinal: false)
             return
         }
-        startFallbackSampler()
+        if stoppedDuringStartup && !samplingReady {
+            markSamplingReady(useFallback: true)
+        } else if samplingReady {
+            startFallbackSampler()
+        }
         notice("连续采集已中断，已切换兼容采集；点按完成可保留当前画面", warning: true)
     }
 
     func finishFromUser(captureFinal: Bool = true) {
-        guard !finished else { return }
+        guard !pipeline.finished else { return }
         finishing()
         stopAutoScrolling(notify: false)
-        stateLock.lock()
+        pipeline.lock.lock()
         let hasAcceptedFrame = Self.shouldCaptureFinalFrame(
-            matchedFrames: matchedFrames,
-            streamFrames: framesReceived,
-            fallbackFrames: fallbackFramesCaptured,
+            matchedFrames: pipeline.matchedFrames,
+            streamFrames: pipeline.framesReceived,
+            fallbackFrames: pipeline.fallbackFramesCaptured,
             commitInFlight: commitInFlight,
-            hasQueuedFrame: latestQueuedFrame != nil
+            hasQueuedFrame: pipeline.latestQueuedFrame != nil
         )
-        let scrollEvents = Int(lastScrollCount)
-        let motionFrames = motionFramesObserved
-        stateLock.unlock()
+        let scrollEvents = Int(pipeline.lastScrollCount)
+        let motionFrames = pipeline.motionFramesObserved
+        pipeline.lock.unlock()
         if hasAcceptedFrame {
             notice("正在等待页面停止并整理长图…")
             finish(.success(CaptureOutput(image: initial, warning: nil)), captureFinal: captureFinal)
@@ -1010,19 +1021,13 @@ final class ScrollCaptureSession {
     }
 
     private func requestAccessibilityForAutoScroll() -> Bool {
-        if AXIsProcessTrusted() {
-            return true
-        }
-        let options = [
-            kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true,
-        ] as CFDictionary
-        _ = AXIsProcessTrustedWithOptions(options)
+        if NativeImage.requestScrollAccessibility() { return true }
         notice("自动滚动需要“辅助功能”权限，请在系统设置中允许 Etch")
         return false
     }
 
     private func runAutoScrollStep() {
-        guard autoScrolling, !finished, autoScrollPhase == .idle else { return }
+        guard autoScrolling, !pipeline.finished, autoScrollPhase == .idle else { return }
         if !autoScrollHasPositionedPointer {
             autoScrollHasPositionedPointer = true
             NativeImage.moveCursor(to: CGPoint(
@@ -1047,7 +1052,7 @@ final class ScrollCaptureSession {
 
         let point = CGPoint(x: globalRect.midX, y: globalRect.midY)
         NativeImage.moveCursor(to: point)
-        automaticStepsPosted += 1
+        pipeline.automaticStepsPosted += 1
         autoScrollStepStartedAt = Date()
         let step = Self.autoScrollStepPoints(regionHeight: globalRect.height)
         let tickCount = max(
@@ -1055,25 +1060,17 @@ final class ScrollCaptureSession {
             Int((step / CGFloat(abs(Self.autoScrollWheelDelta))).rounded(.down))
         )
         autoScrollPhase = .posting
-        var remaining = tickCount
+        autoTicksRemaining = tickCount
         autoScrollTimer?.invalidate()
-        autoScrollTimer = Timer.scheduledTimer(
-            withTimeInterval: Self.autoScrollTickInterval,
-            repeats: true
-        ) { [weak self] timer in
-            guard let self, self.autoScrolling, !self.finished else {
-                timer.invalidate()
-                return
-            }
-            self.postAutoScrollTick(at: point)
-            remaining -= 1
-            if remaining <= 0 {
-                timer.invalidate()
-                self.autoScrollTimer = nil
-                self.autoScrollPhase = .settling
-                self.autoScrollSettleDeadline =
-                    Date().addingTimeInterval(Self.autoScrollSettleDelay)
-            }
+        autoScrollTimer = repeatingTimer(withTimeInterval: Self.autoScrollTickInterval) { session in
+            guard session.autoScrolling else { return false }
+            session.postAutoScrollTick(at: point)
+            session.autoTicksRemaining -= 1
+            guard session.autoTicksRemaining == 0 else { return true }
+            session.autoScrollTimer = nil
+            session.autoScrollPhase = .settling
+            session.autoScrollSettleDeadline = Date().addingTimeInterval(Self.autoScrollSettleDelay)
+            return false
         }
     }
 
@@ -1110,13 +1107,13 @@ final class ScrollCaptureSession {
             autoScrollPausedOutsideSelection = false
             notice("自动滚动继续")
         }
-        stateLock.lock()
-        let latestSequence = latestQueuedFrame?.sequence ?? 0
+        pipeline.lock.lock()
+        let latestSequence = pipeline.latestQueuedFrame?.sequence ?? 0
         let lastCommittedSequence = lastCommittedFrameSequence
-        let settled = stableFrameCount >= 2 || latestQueuedFrame.map { now.timeIntervalSince($0.receivedAt) >= 0.10 } == true
+        let settled = pipeline.stableFrameCount >= 2 || pipeline.latestQueuedFrame.map { now.timeIntervalSince($0.receivedAt) >= 0.10 } == true
         let currentCommitInFlight = commitInFlight
-        let currentStepHasFrame = latestQueuedFrame.map { $0.receivedAt >= autoScrollStepStartedAt } ?? false
-        stateLock.unlock()
+        let currentStepHasFrame = pipeline.latestQueuedFrame.map { $0.receivedAt >= autoScrollStepStartedAt } ?? false
+        pipeline.lock.unlock()
 
         guard currentStepHasFrame, latestSequence > lastCommittedSequence else {
             if now.timeIntervalSince(autoScrollStepStartedAt) >= 0.55 {
@@ -1145,9 +1142,9 @@ final class ScrollCaptureSession {
             autoScrollNoContentCount += 1
         }
         autoScrollPhase = .idle
-        stateLock.lock()
-        let hasAcceptedFrame = matchedFrames > 0
-        stateLock.unlock()
+        pipeline.lock.lock()
+        let hasAcceptedFrame = pipeline.matchedFrames > 0
+        pipeline.lock.unlock()
         if !hasAcceptedFrame && autoScrollNoContentCount >= 3 {
             stopAutoScrolling(notify: true)
             notice("自动滚动未驱动目标页面；请重新授权 Etch 的辅助功能权限，或手动缓慢滚动")
@@ -1189,7 +1186,7 @@ final class ScrollCaptureSession {
         }
     }
 
-    private func captureStableFinalFrame() -> EtchImage? {
+    nonisolated private func captureStableFinalFrame() -> EtchImage? {
         let capture = { [targetWindowID, globalRect] () -> EtchImage? in
             if let targetWindowID,
                let image = try? NativeImage.captureWindow(
@@ -1211,7 +1208,7 @@ final class ScrollCaptureSession {
         return Self.captureStableFrame(capture: capture)
     }
 
-    static func captureStableFrame(
+    nonisolated static func captureStableFrame(
         timeout: TimeInterval = finalFrameCaptureTimeout,
         capture: () -> EtchImage?,
         sleep: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }
@@ -1238,16 +1235,18 @@ final class ScrollCaptureSession {
         captureFinal: Bool = true
     ) {
         stopAutoScrolling(notify: false)
-        stateLock.lock()
-        if finished {
-            stateLock.unlock()
+        pipeline.lock.lock()
+        if pipeline.finished {
+            pipeline.lock.unlock()
             return
         }
-        finished = true
-        let pendingBatch = latestQueuedFrame.map { frame in
-            frame.sequence > lastCommittedFrameSequence ? frameBuffer.drain(through: frame) : []
+        pipeline.finished = true
+        let pendingBatch = pipeline.latestQueuedFrame.map { frame in
+            frame.sequence > lastCommittedFrameSequence ? pipeline.frameBuffer.drain(through: frame) : []
         } ?? []
-        stateLock.unlock()
+        pipeline.latestQueuedFrame = nil
+        pipeline.frameBuffer = ScrollFrameBuffer()
+        pipeline.lock.unlock()
         timer?.invalidate()
         timer = nil
         stopFallbackSampler()
@@ -1256,12 +1255,15 @@ final class ScrollCaptureSession {
 
         worker.async { [weak self] in
             guard let self else { return }
-            if case .success = fallback, captureFinal,
-               let stitcher = self.stitcher {
+            // System Stop forbids further acquisition. Samples delivered
+            // before Stop still belong to this capture and must be drained.
+            if case .success = fallback, let stitcher = self.pipeline.stitcher {
                 for sample in pendingBatch {
+                    if stitcher.reachedOutputLimit { break }
                     _ = try? self.appendFrameWithRecovery(sample.image, to: stitcher, expected: nil)
                 }
-                if let image = self.captureStableFinalFrame(),
+                if captureFinal, !stitcher.reachedOutputLimit,
+                   let image = self.captureStableFinalFrame(),
                    let final = NativeImage.resized(image, width: self.initial.width, height: self.initial.height) {
                     _ = try? self.appendFrameWithRecovery(final, to: stitcher, expected: nil)
                 }
@@ -1273,11 +1275,14 @@ final class ScrollCaptureSession {
             case .failure(let error):
                 warning = "采集中断，已保留可用画面。\(error.localizedDescription)"
             }
-            var matchedFrames = self.stitcher?.matchedFrameCount ?? 0
-            let resynchronizations = self.stitcher?.resynchronizationCount ?? 0
+            if warning == nil && self.pipeline.stitcher?.reachedOutputLimit == true {
+                warning = "长截图达到容量上限，已保留当前结果。"
+            }
+            var matchedFrames = self.pipeline.stitcher?.matchedFrameCount ?? 0
+            let resynchronizations = self.pipeline.stitcher?.resynchronizationCount ?? 0
             let result: EtchImage
             do {
-                guard let stitcher = self.stitcher else {
+                guard let stitcher = self.pipeline.stitcher else {
                     throw RustCoreError.invalidHandle
                 }
                 result = try stitcher.finish()
@@ -1286,10 +1291,10 @@ final class ScrollCaptureSession {
                 result = self.initial
                 warning = "未能可靠拼接连续滚动内容，已保留首帧。请保持页面缓慢连续滚动后重试。"
             }
-            self.stateLock.lock()
-            let observedMotion = self.motionFramesObserved
-            let observedScrollCount = self.lastScrollCount
-            self.stateLock.unlock()
+            self.pipeline.lock.lock()
+            let observedMotion = self.pipeline.motionFramesObserved
+            let observedScrollCount = self.pipeline.lastScrollCount
+            self.pipeline.lock.unlock()
             if warning == nil && matchedFrames == 0 && observedMotion == 0 && observedScrollCount == 0 {
                 warning = Self.unresolvedMotionWarning(scrollEvents: 0, observedMotionFrames: 0)
             }
@@ -1305,17 +1310,15 @@ final class ScrollCaptureSession {
                 matchedFrames: matchedFrames,
                 resynchronizations: resynchronizations
             )
+            let output = CaptureOutput(image: result, warning: warning)
+            self.pipeline.stitcher = nil
             DispatchQueue.main.async {
-                self.stitcher = nil
-                self.completion(.success(CaptureOutput(
-                    image: result,
-                    warning: warning
-                )))
+                self.completion(.success(output))
             }
         }
     }
 
-    private func writeDiagnostic(
+    nonisolated private func writeDiagnostic(
         result: EtchImage,
         warning: String?,
         matchedFrames: UInt32,
@@ -1333,21 +1336,21 @@ final class ScrollCaptureSession {
             at: directory,
             withIntermediateDirectories: true
         )
-        stateLock.lock()
-        let streamFrames = framesReceived
-        let normalized = normalizedFrames
-        let fallbackFrames = fallbackFramesCaptured
-        let fallbackAttempts = fallbackCaptureAttempts
-        let matched = self.matchedFrames
-        let events = matchedEvents
-        let pending = pendingFrames
-        let startAttempts = streamStartAttempts
-        let startFailures = streamStartFailures
-        let startError = streamStartError
-        let motionFrames = motionFramesObserved
-        let debugFirstFrame = debugFirstCommitFrame
-        let debugLastFrame = debugLastCommitFrame
-        stateLock.unlock()
+        pipeline.lock.lock()
+        let streamFrames = pipeline.framesReceived
+        let normalized = pipeline.normalizedFrames
+        let fallbackFrames = pipeline.fallbackFramesCaptured
+        let fallbackAttempts = pipeline.fallbackCaptureAttempts
+        let matched = self.pipeline.matchedFrames
+        let events = pipeline.matchedEvents
+        let pending = pipeline.pendingFrames
+        let startAttempts = pipeline.streamStartAttempts
+        let startFailures = pipeline.streamStartFailures
+        let startError = pipeline.streamStartError
+        let motionFrames = pipeline.motionFramesObserved
+        let debugFirstFrame = pipeline.debugFirstCommitFrame
+        let debugLastFrame = pipeline.debugLastCommitFrame
+        pipeline.lock.unlock()
         if debugFramesEnabled, matchedFrames == 0 {
             try? NativeImage.writePNG(
                 initial,
@@ -1389,7 +1392,7 @@ final class ScrollCaptureSession {
         pending_frames=\(pending)
         matched_frames=\(matchedFrames)
         resynchronizations=\(resynchronizations)
-        automatic_steps_posted=\(automaticStepsPosted)
+        automatic_steps_posted=\(pipeline.automaticStepsPosted)
         scroll_events=\(NativeImage.scrollEventCount())
         final_size=\(result.width)x\(result.height)
         warning=\(warning ?? "none")

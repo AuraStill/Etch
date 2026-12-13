@@ -1,7 +1,7 @@
 //! C ABI FFI 导出层，声明与 `native/Sources/CEtchCore/include/etch_core.h` 一一对应。
 //!
 //! 关键安全契约：
-//! 1. 所有外部入口均通过 `catch_unwind` 隔离 Rust panic，防止跨 C 边界栈展开导致未定义行为；
+//! 1. 文档操作与拼接操作用 `catch_unwind` 将可展开的 Rust panic 转成 C 错误码；
 //! 2. 所有 RGBA 维度计算均经 `checked_rgba_len` 校验，防止乘法溢出；
 //! 3. `etch_core_stitcher_push_owned` 接收 C `malloc` 缓冲区后由 RAII `CMallocGuard` 负责以 C `free` 释放，
 //!    绝不跨分配器移交给 Rust `Vec::from_raw_parts`。
@@ -48,7 +48,7 @@ pub struct NativeDocument {
 }
 
 pub struct NativeStitcher {
-    stitcher: Mutex<DownwardStitcher>,
+    stitcher: Mutex<Option<DownwardStitcher>>,
 }
 
 #[repr(C)]
@@ -99,7 +99,7 @@ unsafe fn write_error(target: *mut *mut c_char, message: impl AsRef<str>) {
 }
 
 unsafe fn input_json<'a>(data: *const u8, length: usize) -> Result<&'a [u8], AppError> {
-    if data.is_null() || length == 0 {
+    if data.is_null() || length == 0 || length > isize::MAX as usize {
         return Err(AppError::InvalidArg("JSON 输入为空".to_owned()));
     }
     // SAFETY: Caller guarantees `data` is valid for reads of `length` contiguous bytes
@@ -134,6 +134,7 @@ fn checked_rgba_len(width: u32, height: u32) -> Option<usize> {
     (width as usize)
         .checked_mul(height as usize)?
         .checked_mul(4)
+        .filter(|&bytes| bytes <= isize::MAX as usize)
 }
 
 unsafe fn decode_rgba_frame(
@@ -193,6 +194,23 @@ unsafe fn with_stitcher_lock<T>(
     handle: *mut NativeStitcher,
     body: impl FnOnce(&mut DownwardStitcher) -> Result<T, AppError>,
 ) -> Result<T, AppError> {
+    // SAFETY: Every caller holds a live handle for the duration of the lock.
+    unsafe {
+        with_stitcher_slot(handle, |slot| {
+            body(slot.as_mut().ok_or_else(finished_error)?)
+        })
+    }
+}
+
+fn finished_error() -> AppError {
+    AppError::InvalidArg("长截图已结束".to_owned())
+}
+
+unsafe fn with_stitcher_slot<T>(
+    handle: *mut NativeStitcher,
+    body: impl FnOnce(&mut Option<DownwardStitcher>) -> Result<T, AppError>,
+) -> Result<T, AppError> {
+    // SAFETY: The caller supplies a live handle or a null pointer.
     let stitcher = unsafe { stitcher(handle) }?;
     let mut guard = stitcher
         .stitcher
@@ -206,7 +224,7 @@ unsafe fn write_stitcher_output(
     output: *mut EtchNativeBuffer,
     error: *mut *mut c_char,
     panic_message: &str,
-    produce: impl FnOnce(&mut DownwardStitcher) -> Result<RgbaImage, AppError>,
+    produce: impl FnOnce(&mut Option<DownwardStitcher>) -> Result<RgbaImage, AppError>,
 ) -> i32 {
     if output.is_null() {
         unsafe { write_error(error, "输出指针为空") };
@@ -214,7 +232,7 @@ unsafe fn write_stitcher_output(
     }
     unsafe { *output = EtchNativeBuffer::empty() };
     let result = catch_unwind(AssertUnwindSafe(|| unsafe {
-        with_stitcher_lock(handle, produce)
+        with_stitcher_slot(handle, produce)
     }));
     unsafe {
         ffi_status(result, error, panic_message, |image| {
@@ -403,7 +421,7 @@ pub unsafe extern "C" fn etch_core_stitcher_create(
 ) -> *mut NativeStitcher {
     match unsafe { decode_rgba_frame(rgba, length, width, height, "首帧") } {
         Ok(image) => Box::into_raw(Box::new(NativeStitcher {
-            stitcher: Mutex::new(DownwardStitcher::new(image)),
+            stitcher: Mutex::new(Some(DownwardStitcher::new(image))),
         })),
         Err(core_error) => {
             unsafe { write_error(error, error_message(&core_error)) };
@@ -426,7 +444,7 @@ pub unsafe extern "C" fn etch_core_stitcher_push(
         unsafe {
             with_stitcher_lock(handle, |value| {
                 let appended = value.push(frame);
-                Ok(if value.reanchored_on_push() {
+                Ok(if value.lost_overlap_on_push() {
                     2
                 } else if value.has_pending_step() {
                     3
@@ -516,7 +534,7 @@ pub unsafe extern "C" fn etch_core_stitcher_finish(
 ) -> i32 {
     unsafe {
         write_stitcher_output(handle, output, error, "Rust 拼接器异常", |guard| {
-            std::mem::replace(guard, DownwardStitcher::new(RgbaImage::new(1, 1))).finish()
+            guard.take().ok_or_else(finished_error)?.finish()
         })
     }
 }
@@ -531,7 +549,10 @@ pub unsafe extern "C" fn etch_core_stitcher_preview(
 ) -> i32 {
     unsafe {
         write_stitcher_output(handle, output, error, "Rust 预览渲染异常", |guard| {
-            guard.preview(max_width, max_height)
+            guard
+                .as_ref()
+                .ok_or_else(finished_error)?
+                .preview(max_width, max_height)
         })
     }
 }

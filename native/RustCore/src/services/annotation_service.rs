@@ -2,21 +2,6 @@ use uuid::Uuid;
 
 use crate::domain::{Annotation, AnnotationDocument, AppError, Color, UndoStack};
 
-// Expand at the call site so the mutation can return directly to the caller.
-macro_rules! with_annotation_checkpoint {
-    ($service:ident, $method:ident($($arg:expr),*)) => {{
-        $service.undo.checkpoint(&$service.document);
-        match $service.document.$method($($arg),*) {
-            Ok(value) => Ok(value),
-            Err(error) => {
-                // Keep checkpoint's redo clearing and capacity eviction on failure.
-                $service.undo.undo.pop();
-                Err(error)
-            }
-        }
-    }};
-}
-
 pub struct AnnotationService {
     pub document: AnnotationDocument,
     pub undo: UndoStack,
@@ -30,23 +15,45 @@ impl AnnotationService {
         }
     }
 
+    // Only publish a checkpoint after the document accepted the edit.
+    // A failed edit must neither evict an old undo nor clear redo.
+    fn edit<T>(
+        &mut self,
+        mutate: impl FnOnce(&mut AnnotationDocument) -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
+        let before = (self.undo.limit > 0).then(|| self.document.clone());
+        let result = mutate(&mut self.document)?;
+        if let Some(snapshot) = before {
+            self.undo.checkpoint_owned(snapshot);
+        }
+        Ok(result)
+    }
+
     pub fn add(&mut self, annotation: Annotation) -> Result<Uuid, AppError> {
-        with_annotation_checkpoint!(self, add(annotation))
+        self.edit(|document| document.add(annotation))
     }
 
     pub fn update(&mut self, annotation: Annotation) -> Result<(), AppError> {
-        with_annotation_checkpoint!(self, update(annotation))
+        self.edit(|document| document.update(annotation))
     }
 
     pub fn remove(&mut self, id: Uuid) -> Result<(), AppError> {
-        with_annotation_checkpoint!(self, remove(id))
+        self.edit(|document| document.remove(id))
     }
 
     pub fn set_z(&mut self, id: Uuid, z: i32) -> Result<(), AppError> {
-        with_annotation_checkpoint!(self, set_z(id, z))
+        self.edit(|document| document.set_z(id, z))
     }
 
     pub fn change_all_colors(&mut self, color: Color) {
+        if self
+            .document
+            .items
+            .iter()
+            .all(|item| item.common().color == color)
+        {
+            return;
+        }
         self.undo.checkpoint(&self.document);
         self.document.change_all_colors(color);
     }
@@ -88,6 +95,23 @@ mod tests {
     }
 
     #[test]
+    fn invalid_text_sizes_are_rejected_and_no_op_recoloring_preserves_redo() {
+        let mut service = AnnotationService::new(AnnotationDocument::new(100, 100));
+        let item = text_annotation();
+        service.add(item.clone()).unwrap();
+        service.set_z(item.id(), 8).unwrap();
+        assert!(service.undo());
+        service.change_all_colors(item.common().color);
+        assert!(service.redo());
+        if let Annotation::Text(mut text) = item {
+            for size in [0.0, -1.0, f32::INFINITY, f32::NAN] {
+                text.font_size = size;
+                assert!(service.update(Annotation::Text(text.clone())).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn successful_mutations_undo_and_redo_each_document() {
         let mut service = AnnotationService::new(AnnotationDocument::new(100, 100));
         let annotation = text_annotation();
@@ -122,7 +146,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_mutations_keep_existing_history_side_effects() {
+    fn failed_mutations_preserve_all_undo_and_redo_snapshots() {
         type Mutation = fn(&mut AnnotationService, Annotation) -> Result<(), AppError>;
         let cases: [(&str, Mutation); 4] = [
             ("标注 ID 已存在", |service, item| {
@@ -161,13 +185,10 @@ mod tests {
                 assert!(matches!(&error, AppError::InvalidArg(detail) if detail == message));
                 assert_eq!(error.to_string(), format!("参数无效：{message}"));
                 assert_eq!(service.document, document);
-                let expected_undo = match limit {
-                    0 => &undo[..1], // No checkpoint was pushed, but failure still pops.
-                    2 => &undo[1..], // Checkpoint evicts the oldest snapshot before failure.
-                    _ => &undo[..],
-                };
-                assert_eq!(service.undo.undo, expected_undo);
-                assert_eq!(service.undo.redo, if limit == 0 { &redo[..] } else { &[] });
+                assert_eq!(service.undo.undo, undo);
+                assert_eq!(service.undo.redo, redo);
+                assert!(service.redo());
+                assert_eq!(service.document.items[0].common().z, 3);
             }
         }
     }

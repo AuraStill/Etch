@@ -53,12 +53,12 @@ enum ScrollCaptureCommitPolicy {
         return nil
     }
 
-    /// Keyboard paging and accessibility scrolling change the page without
-    /// emitting `NSEvent.scrollWheel`. They are still valid captures as long as
-    /// the live viewport has changed and then held still long enough to be a
-    /// reliable overlap anchor.
+    /// Keyboard, scripted and accessibility scrolling can move many screens
+    /// without a single wheel event. Drain a burst before the bounded buffer
+    /// compacts, while still waiting for an isolated change to settle.
     static func motionReason(
         observedMotion: Bool,
+        bufferedChanges: Int = 0,
         stableFrameCount: Int,
         idleDuration: TimeInterval,
         hasAcceptedFrame: Bool,
@@ -66,13 +66,9 @@ enum ScrollCaptureCommitPolicy {
         commitInFlight: Bool,
         sinceLastCommit: TimeInterval
     ) -> ScrollCaptureCommitReason? {
-        guard observedMotion,
-              stableFrameCount >= settledFrameCount,
-              hasQueuedFrame,
-              !commitInFlight
-        else {
-            return nil
-        }
+        guard observedMotion, hasQueuedFrame, !commitInFlight else { return nil }
+        if bufferedChanges >= 2, sinceLastCommit >= 0.045 { return .continuous }
+        guard stableFrameCount >= settledFrameCount else { return nil }
         let spacing = hasAcceptedFrame ? lockedCommitSpacing : firstCommitSpacing
         guard sinceLastCommit >= spacing, idleDuration >= settleDelay else {
             return nil

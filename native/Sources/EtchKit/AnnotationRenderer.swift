@@ -231,6 +231,11 @@ public enum AnnotationRenderer {
                 items.append(preview)
             }
         }
+        // The normal append-only order is already sorted. Avoid copying
+        // large pen paths on every redraw of a zoomed canvas.
+        if zip(items, items.dropFirst()).allSatisfy({ $0.common.z <= $1.common.z }) {
+            return items
+        }
         return items.sorted { $0.common.z < $1.common.z }
     }
 
@@ -242,15 +247,18 @@ public enum AnnotationRenderer {
         let width = Int(image.width)
         let height = Int(image.height)
         let bounds = CGRect(x: 0, y: 0, width: width, height: height)
-        let rowBytes = width * 4
-        var pixels = Data(count: rowBytes * height)
+        guard let layout = RGBALayout(width: width, height: height),
+              layout.byteCount == image.rgba.count else {
+            throw NativeCaptureError.failed("标注图像的像素尺寸无效")
+        }
+        var pixels = Data(count: layout.byteCount)
         let rendered = pixels.withUnsafeMutableBytes { raw -> Bool in
             guard let context = CGContext(
                 data: raw.baseAddress,
                 width: width,
                 height: height,
                 bitsPerComponent: 8,
-                bytesPerRow: rowBytes,
+                bytesPerRow: layout.rowBytes,
                 space: CGColorSpace.etchDeviceRGB,
                 bitmapInfo: CGBitmapInfo.etchRGBA.rawValue
             ) else { return false }

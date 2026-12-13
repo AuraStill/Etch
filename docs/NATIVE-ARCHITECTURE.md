@@ -1,4 +1,4 @@
-# Etch 2.0.1 原生架构设计文档
+# Etch 原生架构设计文档
 
 本文档面向参与 Etch 开发与代码审查的贡献者，详细阐述系统的进程模型、分层职责、核心数据流、跨语言内存所有权边界以及扩展点。
 
@@ -9,13 +9,13 @@
 Etch 采用 **单应用主进程 + 独立按需 OCR 子进程** 模型，摒弃 WebView/Electron/Tauri 运行时，消除跨运行时图像序列化开销：
 
 - **主进程（`Etch.app`）**：Swift/AppKit 外壳 + 按需 SwiftUI 页面 + Objective-C 系统采集桥接 + 静态链接的 Rust 核心库（`libetch_core.a`）。
-- **按需子进程（`EtchOCRHelper`）**：仅在用户点击「识别文字」时短暂启动，通过内存映射（`.mappedIfSafe`）读取 RGBA 像素并执行 Apple Vision 识别，结束后立即退出，保证主进程空闲时 **0 MB** Vision 内存常驻。
+- **按需子进程（`EtchOCRHelper`）**：仅在用户点击「识别文字」时短暂启动，通过内存映射（`.mappedIfSafe`）读取 RGBA 像素并执行 Apple Vision 识别，识别结束后退出。主进程在滚动配准恢复时也可能调用 Vision。
 
 ```mermaid
 flowchart LR
     subgraph MainProcess["Etch.app 主进程 (单进程低内存)"]
         direction TB
-        Shell["AppKit 菜单栏 & 生命周期<br/>AppController / HotKeyManager"]
+        Shell["AppKit 菜单栏 & 生命周期<br/>AppController / AppMenus / HotKeyManager"]
         SwiftUI["按需 SwiftUI 页面<br/>HomeView / SettingsView"]
         Capture["采集编排层<br/>CaptureCoordinator / ScrollCaptureSession<br/>DelayedCaptureController / ScrollHUDController"]
         Editor["原生标注与输出层<br/>EditorWindowController / EditorCanvasView<br/>EditorBaseImageView / AnnotationRenderer / EditorOutput"]
@@ -57,14 +57,22 @@ flowchart LR
 
 | 模块 | 核心文件 | 职责说明 |
 | --- | --- | --- |
-| 应用编排 | `AppController.swift`、`HotKeyManager.swift`、`Persistence.swift` | 菜单栏入口、Carbon 全局快捷键、设置持久化、历史记录上限（3 条）管理与退出前采集会话清理 |
-| 首页与设置 | `HomeView.swift`、`SwiftUIViews.swift` | 透底毛玻璃首页、历史缩略图异步加载、设置面板（快捷键实时预览、OCR 开关、色板管理） |
+| 应用编排 | `AppController.swift`、`AppMenus.swift`、`HotKeyManager.swift`、`Persistence.swift` | 菜单栏入口、Carbon 全局快捷键、设置持久化、历史记录上限（3 条）管理与退出前采集会话清理 |
+| 界面基础 | `EtchDesign.swift`、`SwiftUIViews.swift` | 浅色和深色语义色、卡片与浮窗、按钮交互、窗口显示及减少动态效果 |
+| 首页与设置 | `HomeView.swift`、`SettingsView.swift`、`SettingsDraft.swift` | 首页按历史 ID 取消旧加载，设置草稿与持久化共用校验逻辑，保存前允许编辑不完整的色值 |
 | 采集与长截图 | `CaptureCoordinator.swift`、`ScrollCaptureSession.swift`、`ScrollCaptureCommitPolicy.swift`、`ScrollCaptureVisionAlignment.swift` | 普通框选截图、60 FPS SCK 帧流消费、帧合并队列、自动滚动闭环与 Vision 恢复对齐 |
-| 悬浮控制 HUD | `ScrollHUDController.swift`、`ScrollHUDLayout.swift`、`DelayedCaptureController.swift` | 长截图多屏智能避让浮窗（实时预览、自动滚动、黏性告警）与 3 秒倒计时毛玻璃浮窗 |
-| 标注编辑器 | `EditorWindowController.swift`、`EditorCanvasView.swift`、`EditorBaseImageView.swift`、`EditorAnnotationOverlayView.swift` | 居中悬浮毛玻璃底栏、双层分离画布（分块底图 + 矢量标注层）、悬浮文字格式微条与多行自适应备注 |
-| 渲染与样式 | `AnnotationRenderer.swift`、`AnnotationStyle.swift`、`AnnotationStyleInspector.swift`、`ImageZoomGeometry.swift` | CoreGraphics 实时绘制与导出光栅化（共享同一绘制逻辑，所见即所得）、样式检视器与缩放几何 |
-| 输出与离线 OCR | `EditorOutput.swift`、`OCREngine.swift`、`PinWindowController.swift` | 统一的异步可取消输出流水线（复制/保存/钉图/OCR + 原子回滚）、内存映射 OCR 桥接与分块钉图 |
+| 悬浮控制 HUD | `ScrollHUDController.swift`、`ScrollHUDLayout.swift`、`ScrollHUDView.swift`、`ScrollPresentation.swift`、`DelayedCaptureController.swift` | 长截图多屏智能避让浮窗（实时预览、自动滚动、黏性告警）与 3 秒倒计时毛玻璃浮窗 |
+| 标注编辑器 | `EditorWindowController.swift`、`EditorToolbar.swift`、`EditorCanvasView.swift`、`AnnotationTextView.swift`、`EditorNotice.swift` | 窗口管理输出，工具栏负责布局和命令，画布处理标注，文字编辑和可穿透的反馈浮层独立维护 |
+| 渲染与样式 | `AnnotationRenderer.swift`、`AnnotationStyle.swift`、`AnnotationStyleInspector.swift`、`ImageZoomGeometry.swift`、`ImageTileRenderer.swift` | CoreGraphics 实时绘制与导出光栅化（共享同一绘制逻辑，所见即所得）、样式检视器与缩放几何 |
+| 输出与离线 OCR | `EditorOutput.swift`、`OCREngine.swift`、`OCRResultController.swift`、`PinWindowController.swift`、`QuickPreviewController.swift` | 统一的异步可取消输出流水线（复制/保存/钉图/OCR + 原子回滚）、内存映射 OCR 桥接与分块钉图 |
 | 原生桥接 | `NativeSupport.swift`、`RustCore.swift`、`Models.swift` | 统一封装 C/ObjC 与 Rust FFI 调用、共享 `CGColorSpace.etchDeviceRGB` / `CGBitmapInfo.etchRGBA` |
+
+#### 界面状态与资源生命周期
+
+- 菜单栏把 AppKit 动作转换为 `AppMenus.Command`。每次打开菜单时读取倒计时、选区和 `ScrollPresentation.phase`。长图状态进入收尾阶段后，迟到的高度、提示和自动滚动事件均不再刷新界面。
+- 实时预览按长宽比显示全图或全图加末尾局部。两者共用拼接器的有界预览。紧凑浮窗只显示状态、高度、操作提示和按钮。
+- 标注工具和紧凑菜单共享工具顺序、图标、快捷键及当前选择。工具栏按窗口宽度和 OCR 开关决定显示分组。调色菜单和样式弹窗都使用本次编辑的设置快照，保存位置在导出时读取。
+- 编辑器与钉图共用 `ImageTileRenderer`，根据当前窗口的屏幕倍率选取缩略图或原图，再按脏矩形裁切。复制预览独立于常驻钉图，新复制和新截图都取消旧预览及其关闭任务。
 
 ### 2.2 Objective-C 系统能力层（`native/NativeSupport/`）
 
@@ -84,8 +92,9 @@ flowchart LR
 
 - `domain/annotation.rs` & `domain/color.rs`：不可变语义的标注领域模型、坐标/透明度边界校验、步骤编号连续压缩与重排算法。
 - `services/annotation_service.rs`：快照式撤销/重做历史栈与批量改色。
-- `services/stitch_service.rs`：增量向下拼接引擎（`DownwardStitcher`），包含扫描线快速平移、栈上零堆分配 `LumaStats` 行对比、固定顶栏/底栏检测、全重叠验证、128 MiB / 32,768px 预算上限与 2×2 零克隆预览采样。
-- `ffi.rs`：C ABI 导出边界，全部入口经 `catch_unwind` 隔离 panic；使用 `checked_rgba_len` 防维度溢出；`etch_core_stitcher_push_owned` 通过 RAII `CMallocGuard` 严格使用 C `free` 释放外来堆内存，杜绝跨分配器 UB。
+- `services/stitch_service.rs`：`DownwardStitcher` 负责方向判断、候选验证、固定栏分离和待提交帧。长图扩展受 128 MiB 和 32,768 行预算约束。预览直接采样输出缓冲区。
+- `services/stitch_service/registration.rs` 负责双向唯一匹配、周期检测和历史行索引，详见[滚动长截图的重复检测与回归测试](SCROLL-STITCHING.md)。
+- `ffi.rs`：C ABI 导出边界，文档和拼接操作用 `catch_unwind` 将可展开的 panic 转成错误状态；使用 `checked_rgba_len` 防维度溢出；`etch_core_stitcher_push_owned` 通过 RAII `CMallocGuard` 严格使用 C `free` 释放外来堆内存，杜绝跨分配器 UB。
 
 ---
 
@@ -117,20 +126,25 @@ sequenceDiagram
         Session->>Cap: 建立 60 FPS SCStream (过滤非 Complete 帧)
         loop 用户手动滚动或自动滚动
             Cap->>Session: vImage BGRA->RGBA 帧回调
-            Session->>Session: ScrollFrameBuffer 节流合并
+            Session->>Session: ScrollFrameBuffer 节流合并，保留中间帧
             Session->>Rust: matchFrame(rgba) + 滚轮预期位移
             alt 正常匹配 / 确认
                 Rust-->>Session: appended / pending + 2x2 实时预览
-            else 跳跃失配
+            else 短暂失配
                 Session->>Session: ScrollCaptureVisionAlignment 恢复位移估计
                 Session->>Rust: appendWithDelta(frame, delta)
+            else 持续失去重叠
+                Rust-->>Session: 保留最后可拼接位置，提示回滚补拍
             end
         end
         User->>Session: 点击「完成」
-        Session->>Rust: finish() 封口输出最终长图
+        Session->>Session: 停止接收并处理已交付的帧，系统停止时禁止再截图
+        Session->>Rust: finish() 单次消费并输出最终长图
         Rust-->>Coord: CaptureOutput -> 打开 EditorWindowController
     end
 ```
+
+采集界面与定时器由 `@MainActor` 管理。串行工作队列独占拼接器与最近一次提交的图像。采样回调和主线程通过 `pipeline.lock` 交换帧与计数。停流时先禁用回调并排空采样队列，再异步等待系统结束采集。
 
 ### 3.2 编辑器标注与异步可取消输出流程
 
@@ -150,6 +164,8 @@ flowchart LR
     Raster --> OCR["写入临时 RGBA -> EtchOCRHelper (mmap)"]
     Output -- "用户点击取消 / 出错" --> Rollback["output.discard()<br/>清理暂存 PNG 与历史文件"]
 ```
+
+导出使用触发操作时的文档快照。导出完成及延迟关窗前分别比对当前文档和文字草稿。若有新增修改，保留编辑器并提示用户已导出上一版。
 
 ---
 
@@ -186,9 +202,9 @@ flowchart TD
 
 ## 6. 质量与测试体系
 
-执行 `./scripts/test-native.sh` 会按顺序运行全量门禁：
-1. `cargo fmt --check`：Rust 代码格式强制一致；
-2. `cargo test`：37 项 Rust 单元测试（标注校验、历史栈、步骤排序、零堆分配拼接、FFI 溢出与安全释放）；
-3. `cargo clippy --all-targets -- -D warnings`：Rust 零警告；
-4. `cargo build --release`：产出最新 `libetch_core.a` 供 Swift 链接；
-5. `swift test`（`-warnings-as-errors`）：91 项 Swift 单元测试与 AppKit UI 工作流测试（覆盖选区微调、长截图突发滚动、备注字号快捷键、底栏响应式、ImageIO 原子 PNG 覆写、钉图分块渲染、OCR 取消与异步回滚）。
+- `PresentationTests` 覆盖采集阶段转换、延迟取消、历史缩略图淘汰、设置校验、工具图标和快捷键、自定义色板第二行，以及 OCR 开关组合下工具栏各宽度临界点。
+- `./scripts/test-native.sh` 依次运行 Rust 格式检查、单元测试和严格 Clippy 检查，重建 Release 静态库后运行 Swift、AppKit、原生桥接与 FFI 测试。
+- `swift test --package-path native -Xswiftc -strict-concurrency=complete -Xswiftc -warnings-as-errors` 检查完整的 Swift 并发隔离。运行前先生成 Rust 静态库。
+- `./scripts/test-scroll-browser.sh` 在本机 Chromium 中生成三类页面，逐像素核对九组滚动轨迹并执行 Vision 配准测试。环境、性能和复现方法见[长截图测试说明](SCROLL-STITCHING.md)。
+- `./scripts/test-scroll-live.sh` 在已连接的显示器上启动本地 WebKit 测试窗口，使用 ScreenCaptureKit 和实际会话检查连续性及断点恢复。
+- AppKit 测试使用 `AppKitTestCase` 在首次合成按钮点击前处理一次启动事件。SwiftPM 的 XCTest 宿主没有应用主事件循环。独立的 AppKit 对照实验中，直接调用可见按钮的 `performClick` 可留下 448 字节的 HIToolbox 事件分配，正常事件循环及预处理启动事件的 XCTest 均未报告该分配。另有 96 字节源于 XCTest 为字号工具栏约束冲突解析调试符号，工具栏改为先测量按钮栈、再安装约束。两项检查均未使用泄漏过滤规则。

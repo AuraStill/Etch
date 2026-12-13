@@ -17,6 +17,7 @@ final class AnnotationStyleInspector: NSViewController {
     private let kind: EtchTool
     private var style: AnnotationStyle
     private let selected: Bool
+    private let presets: [EtchColor]
     private let apply: (AnnotationStyle, Bool) -> Void
     private var hue: CGFloat = 0
     private var saturation: CGFloat = 0
@@ -28,7 +29,9 @@ final class AnnotationStyleInspector: NSViewController {
     private var presetButtons: [(EtchColor, NSButton)] = []
     private enum Attribute: Int { case hue, saturation, brightness, opacity, size }
 
-    init(kind: EtchTool, style: AnnotationStyle, selected: Bool, apply: @escaping (AnnotationStyle, Bool) -> Void) {
+    init(kind: EtchTool, style: AnnotationStyle, selected: Bool, presets: [EtchColor] = EtchColor.defaults,
+         apply: @escaping (AnnotationStyle, Bool) -> Void) {
+        self.presets = Array(presets.prefix(Settings.maxPresetCount))
         self.kind = kind
         self.style = style
         self.selected = selected
@@ -83,16 +86,21 @@ final class AnnotationStyleInspector: NSViewController {
         header.widthAnchor.constraint(equalToConstant: 236).isActive = true
 
         if kind != .mosaic && kind != .highlight {
-            let swatchRow = NSStackView()
-            swatchRow.orientation = .horizontal
-            swatchRow.alignment = .centerY
-            swatchRow.spacing = 6
-            for (index, preset) in EtchColor.defaults.enumerated() {
+            var swatchRow = NSStackView()
+            for (index, preset) in presets.enumerated() {
+                if index.isMultiple(of: 9) {
+                    swatchRow = NSStackView()
+                    swatchRow.orientation = .horizontal
+                    swatchRow.alignment = .centerY
+                    swatchRow.spacing = 6
+                    stack.addArrangedSubview(swatchRow)
+                }
                 let button = NSButton(title: "", target: self, action: #selector(pickPreset(_:)))
                 button.isBordered = false
                 button.wantsLayer = true
                 button.tag = index
                 button.toolTip = preset.hex
+                button.setAccessibilityLabel("标注颜色 " + preset.hex)
                 button.layer?.cornerRadius = 10
                 button.layer?.backgroundColor = preset.cgColor
                 button.layer?.borderWidth = 1.5
@@ -103,7 +111,6 @@ final class AnnotationStyleInspector: NSViewController {
                 presetButtons.append((preset, button))
                 swatchRow.addArrangedSubview(button)
             }
-            stack.addArrangedSubview(swatchRow)
 
             let sep = NSBox()
             sep.boxType = .separator
@@ -170,8 +177,8 @@ final class AnnotationStyleInspector: NSViewController {
     }
 
     @objc private func pickPreset(_ sender: NSButton) {
-        guard EtchColor.defaults.indices.contains(sender.tag) else { return }
-        let chosen = EtchColor.defaults[sender.tag]
+        guard presets.indices.contains(sender.tag) else { return }
+        let chosen = presets[sender.tag]
         style.color = EtchColor(r: chosen.r, g: chosen.g, b: chosen.b, a: style.color.a)
         syncHSBFromColor()
         sliders[.hue]?.doubleValue = hue * 360

@@ -6,7 +6,9 @@
 //! 3. 栈上零堆分配 `LumaStats` 行对比 + Patch 结构评分 + 全重叠行验证（`overlap_agrees`）；
 //! 4. 严格执行 128 MiB / 32,768 px 内存与高度上限，并提供零克隆 2×2 实时缩略预览。
 
+mod registration;
 use image::RgbaImage;
+use registration::{scanline_translation, OutputHistory};
 
 use crate::domain::AppError;
 
@@ -14,7 +16,7 @@ const MIN_MATCH_SCORE: f32 = 0.82;
 const ROW_SAMPLES: u32 = 36;
 const COLUMN_SAMPLES: u32 = 64;
 const MIN_CONTENT_OVERLAP: u32 = 24;
-const MIN_FIXED_FOOTER: u32 = 24;
+const MIN_FIXED_FOOTER: u32 = 6;
 const PATCH_ROWS: u32 = 20;
 const PATCH_HEIGHT: u32 = 5;
 const PATCH_COLUMNS: usize = 64;
@@ -31,6 +33,7 @@ pub struct DownwardStitcher {
     width: u32,
     previous: RgbaImage,
     output: Vec<u8>,
+    history: OutputHistory,
     last_delta: Option<u32>,
     last_step: Option<ScrollStep>,
     expected_delta: Option<u32>,
@@ -40,7 +43,7 @@ pub struct DownwardStitcher {
     fixed_footer: Option<FixedFooter>,
     tentative: Option<TentativeStep>,
     previous_is_output_tail: bool,
-    reanchored_on_push: bool,
+    lost_overlap_on_push: bool,
     max_output_height: u32,
     hit_output_limit: bool,
 }
@@ -68,6 +71,7 @@ impl DownwardStitcher {
             previous: first.clone(),
             max_output_height: max_output_height.max(first.height()),
             output: first.into_raw(),
+            history: OutputHistory::default(),
             last_delta: None,
             last_step: None,
             expected_delta: None,
@@ -77,15 +81,15 @@ impl DownwardStitcher {
             fixed_footer: None,
             tentative: None,
             previous_is_output_tail: true,
-            reanchored_on_push: false,
+            lost_overlap_on_push: false,
             hit_output_limit: false,
         }
     }
 
     pub fn push(&mut self, frame: RgbaImage) -> bool {
         self.last_step = None;
-        self.reanchored_on_push = false;
-        if frame.dimensions() != self.previous.dimensions() {
+        self.lost_overlap_on_push = false;
+        if self.reached_output_limit() || frame.dimensions() != self.previous.dimensions() {
             return false;
         }
 
@@ -94,55 +98,82 @@ impl DownwardStitcher {
         // commit both steps. Continuous scrolling normally supplies many
         // candidates; a one-frame visual jitter no longer corrupts the output.
         if let Some(tentative) = self.tentative.as_ref() {
-            let changed = changed_content_ratio(&tentative.frame, &frame) >= 0.003;
+            let changed = content_changed(&tentative.frame, &frame, 3);
             if !changed {
                 return false;
             }
-            if let Some(step) = self.confirm_tentative(&frame) {
+            let shift = scanline_translation(&tentative.frame, &frame);
+            // A bounce is relative to the furthest verified viewport, even
+            // before the two-step commit. Never replace it with a shorter one.
+            if shift.is_some_and(|value| value <= 0) {
+                self.unmatched_frames = 0;
+                return false;
+            }
+            if shift.is_none() && self.already_captured(&frame) {
+                self.unmatched_frames = 0;
+                return false;
+            }
+            if let Some(step) = self.confirm_tentative(&frame, shift) {
                 return self.append_step(frame, step);
             }
         }
 
         // Ignore title-bar activation, cursor and small repaint changes.
-        let changed = changed_content_ratio(&self.previous, &frame) >= 0.003;
+        let changed = content_changed(&self.previous, &frame, 3);
         if !changed {
+            // A still first stream frame can differ by a rounding unit from
+            // the single-frame screenshot. Match subsequent frames against
+            // that exact stream rendering, without changing output pixels.
+            if self.matched_frames == 0
+                && self.tentative.is_none()
+                && self.previous_is_output_tail
+                && self
+                    .previous
+                    .iter()
+                    .zip(frame.iter())
+                    .all(|(a, b)| a.abs_diff(*b) <= 3)
+            {
+                self.previous = frame;
+                self.unmatched_frames = 0;
+            }
             return false;
         }
         let preferred_delta = self.expected_delta.take().or(self.last_delta);
-        let Some(step) = find_scroll_step(&self.previous, &frame, preferred_delta) else {
-            // Never stay anchored to a viewport that the page has already
-            // scrolled past. A transient blur/noise frame can fail matching
-            // while still overlapping, so wait for a few frames before moving
-            // the anchor. This lets later continuous frames recover instead of
-            // timing out against the first frame forever.
-            if scanline_translation(&self.previous, &frame).is_some_and(|shift| shift <= 0) {
-                return false;
-            }
-            self.unmatched_frames += 1;
-            if self.unmatched_frames >= MAX_UNMATCHED_FRAMES {
-                // Keep a verified output tail when an elastic scroll briefly
-                // presents unrelated frames at the end of the document.
-                if let Some(verified) = self.tentative.take() {
-                    self.append_step(verified.frame, verified.step);
-                }
-                self.previous = frame;
-                self.previous_is_output_tail = false;
-                self.reanchored_on_push = true;
-                self.last_delta = None;
-                self.unmatched_frames = 0;
-                if self.matched_frames > 0 {
-                    self.resynchronizations += 1;
-                }
-            }
+        let shift = scanline_translation(&self.previous, &frame);
+        if shift.is_some_and(|value| value < MIN_MEANINGFUL_DELTA as i32)
+            || (shift.is_none() && self.already_captured(&frame))
+        {
+            self.unmatched_frames = 0;
+            return false;
+        }
+        let Some(step) = find_scroll_step(&self.previous, &frame, preferred_delta, shift) else {
+            // A distant jump has no defensible seam. Keep the trusted tail
+            // and signal one gap per burst. Scrolling back can then bridge
+            // the missing interval without splicing unrelated page content.
+            self.unmatched_frames = self.unmatched_frames.saturating_add(1);
+            self.lost_overlap_on_push = self.unmatched_frames == MAX_UNMATCHED_FRAMES;
             return false;
         };
+        self.unmatched_frames = 0;
+        // The UI checks the limit before consuming the stitcher at Done.
+        // Never advertise a pending step that cannot fit in the final image.
+        if self.would_exceed_limit(step) {
+            let appended = self.flush_pending();
+            self.hit_output_limit = true;
+            return appended;
+        }
         self.tentative = Some(TentativeStep { frame, step });
         false
     }
 
-    fn confirm_tentative(&mut self, frame: &RgbaImage) -> Option<ScrollStep> {
+    fn already_captured(&mut self, frame: &RgbaImage) -> bool {
+        let footer = self.fixed_footer.as_ref().map_or(0, |value| value.rows);
+        self.history.contains(&self.output, frame, footer)
+    }
+
+    fn confirm_tentative(&mut self, frame: &RgbaImage, shift: Option<i32>) -> Option<ScrollStep> {
         let tentative = self.tentative.as_ref()?;
-        let step = find_scroll_step(&tentative.frame, frame, Some(tentative.step.delta))?;
+        let step = find_scroll_step(&tentative.frame, frame, Some(tentative.step.delta), shift)?;
         let bottom_trim = self.fixed_footer.as_ref().map_or_else(
             || {
                 if tentative.step.bottom_trim > 0 {
@@ -154,11 +185,7 @@ impl DownwardStitcher {
             |footer| footer.rows,
         );
         // The second offset is relative to the tentative frame.
-        let rows = tentative.step.delta + step.delta + self.new_footer_rows(tentative.step);
         Self::source_rows(frame.height(), step, bottom_trim)?;
-        if !self.reserve_appended_rows(rows) {
-            return None;
-        }
         let verified = self.tentative.take()?;
         self.append_step(verified.frame, verified.step)
             .then_some(step)
@@ -180,6 +207,9 @@ impl DownwardStitcher {
             return false;
         }
         let row_bytes = self.width as usize * 4;
+        if row_bytes == 0 {
+            return false;
+        }
         let source_start = rows.start as usize * row_bytes;
         let source_end = rows.end as usize * row_bytes;
         let Some(new_rows_slice) = frame.as_raw().get(source_start..source_end) else {
@@ -196,6 +226,7 @@ impl DownwardStitcher {
                 };
                 // A footer may appear after several successful appends.
                 self.output.truncate(truncated_len);
+                self.history.truncate(truncated_len / row_bytes);
             }
             self.fixed_footer = Some(FixedFooter {
                 rows: bottom_trim,
@@ -240,6 +271,13 @@ impl DownwardStitcher {
         }
     }
 
+    fn would_exceed_limit(&self, step: ScrollStep) -> bool {
+        self.output_height()
+            .saturating_add(step.delta)
+            .saturating_add(self.new_footer_rows(step))
+            > self.max_output_height
+    }
+
     fn reserve_appended_rows(&mut self, count: u32) -> bool {
         let next_height = self.output_height().saturating_add(count);
         if self.hit_output_limit || next_height > self.max_output_height {
@@ -275,8 +313,8 @@ impl DownwardStitcher {
         &self.previous
     }
 
-    pub(crate) fn reanchored_on_push(&self) -> bool {
-        self.reanchored_on_push
+    pub(crate) fn lost_overlap_on_push(&self) -> bool {
+        self.lost_overlap_on_push
     }
 
     pub(crate) fn has_pending_step(&self) -> bool {
@@ -288,7 +326,7 @@ impl DownwardStitcher {
     }
 
     pub fn resynchronizations(&self) -> usize {
-        self.resynchronizations
+        self.resynchronizations + usize::from(self.unmatched_frames >= MAX_UNMATCHED_FRAMES)
     }
 
     pub fn matched_frames(&self) -> usize {
@@ -330,7 +368,12 @@ impl DownwardStitcher {
     pub fn append_with_delta(&mut self, frame: RgbaImage, delta: u32) -> bool {
         if frame.dimensions() != self.previous.dimensions()
             || delta < MIN_MEANINGFUL_DELTA
-            || changed_content_ratio(&self.previous, &frame) < 0.003
+            || delta >= frame.height()
+            || self
+                .tentative
+                .as_ref()
+                .is_some_and(|pending| delta < pending.step.delta)
+            || !content_changed(&self.previous, &frame, 3)
         {
             return false;
         }
@@ -346,7 +389,11 @@ impl DownwardStitcher {
         };
         match scanline_translation(&self.previous, &frame) {
             Some(shift) if shift != delta as i32 => return false,
-            None if !overlap_agrees(&self.previous, &frame, step) => return false,
+            None if self.already_captured(&frame)
+                || !overlap_agrees(&self.previous, &frame, step) =>
+            {
+                return false
+            }
             _ => {}
         }
         let appended = self.append_step(frame, step);
@@ -356,7 +403,6 @@ impl DownwardStitcher {
         appended
     }
 
-    #[cfg(test)]
     fn flush_pending(&mut self) -> bool {
         if let Some(tentative) = self.tentative.take() {
             self.append_step(tentative.frame, tentative.step)
@@ -373,12 +419,13 @@ impl DownwardStitcher {
         // The live path normally confirms a tentative step with the next
         // frame. At Done the user has explicitly sealed the current viewport,
         // so its already verified step must not be left behind.
-        if let Some(tentative) = self.tentative.take() {
-            self.append_step(tentative.frame, tentative.step);
-        }
+        self.flush_pending();
         let mut output = self.output;
         if let Some(footer) = self.fixed_footer {
             output.extend_from_slice(&footer.rgba);
+        }
+        if self.width == 0 || output.is_empty() {
+            return Err(AppError::Stitch("长图尺寸无效".to_owned()));
         }
         let height = (output.len() / (self.width as usize * 4)) as u32;
         RgbaImage::from_raw(self.width, height, output)
@@ -491,15 +538,14 @@ struct VerificationRow {
     is_informative: bool,
 }
 
-struct OffsetVerificationPlan {
+struct OffsetVerificationPlan<'a> {
     rows: Vec<VerificationRow>,
-    previous_luma: Vec<u8>,
-    width: u32,
+    previous: &'a RgbaImage,
     height: u32,
 }
 
-impl OffsetVerificationPlan {
-    fn new(previous: &RgbaImage, current: &RgbaImage) -> Option<Self> {
+impl<'a> OffsetVerificationPlan<'a> {
+    fn new(previous: &'a RgbaImage, current: &RgbaImage) -> Option<Self> {
         if previous.dimensions() != current.dimensions() {
             return None;
         }
@@ -556,8 +602,7 @@ impl OffsetVerificationPlan {
         }
         Some(Self {
             rows,
-            previous_luma: luma_plane(previous),
-            width,
+            previous,
             height,
         })
     }
@@ -590,8 +635,7 @@ impl OffsetVerificationPlan {
                 .iter()
                 .zip(row.values.iter())
                 .filter(|(x, value)| {
-                    self.previous_luma[((row.y + offset) * self.width + **x) as usize]
-                        .abs_diff(**value)
+                    pixel_luma(self.previous.get_pixel(**x, row.y + offset).0).abs_diff(**value)
                         <= 24
                 })
                 .count();
@@ -611,52 +655,16 @@ impl OffsetVerificationPlan {
     }
 }
 
-/// Unique scanlines provide a signed displacement even on pages with repeated
-/// cards. Flat or repeated rows cannot vote. Dynamic pages fall back to the
-/// patch matcher when the independent scanlines do not agree.
-fn scanline_translation(previous: &RgbaImage, next: &RgbaImage) -> Option<i32> {
-    use std::collections::HashMap;
-    let height = previous.height() as i32;
-    if previous.dimensions() != next.dimensions() || height < 32 || previous.width() < 24 {
-        return None;
-    }
-    let columns: Vec<_> = (0..48)
-        .map(|i| (2 * i + 1) * previous.width() / 96)
-        .collect();
-    let fingerprint = |image: &RgbaImage, y: u32| {
-        columns.iter().fold(0xcbf29ce484222325_u64, |hash, &x| {
-            let pixel = u32::from_le_bytes(image.get_pixel(x, y).0);
-            (hash ^ u64::from(pixel)).wrapping_mul(0x100000001b3)
-        })
-    };
-    let mut locations = HashMap::with_capacity(height as usize);
-    for y in 0..height {
-        locations
-            .entry(fingerprint(previous, y as u32))
-            .and_modify(|v| *v = -1)
-            .or_insert(y);
-    }
-    let mut votes = vec![0_u32; 2 * height as usize];
-    let mut total = 0;
-    for y in 0..height {
-        if let Some(&old) = locations.get(&fingerprint(next, y as u32)) {
-            if old >= 0 {
-                votes[(height + old - y) as usize] += 1;
-                total += 1;
-            }
-        }
-    }
-    let (i, &best) = votes.iter().enumerate().max_by_key(|(_, n)| *n)?;
-    (best >= 8 && best * 4 >= total * 3).then_some(i as i32 - height)
-}
-
 /// Check the proposed seam in both images. A near-white strip can match
 /// another blank strip while the text above it has moved in the opposite
 /// direction (Safari's elastic overscroll). Score ink from either image so a
 /// missing title counts against a match just as much as a duplicated title.
 fn overlap_agrees(a: &RgbaImage, b: &RgbaImage, step: ScrollStep) -> bool {
     let start = step.top_trim;
-    let end = b.height().saturating_sub(step.bottom_trim + step.delta);
+    let end = b
+        .height()
+        .saturating_sub(step.bottom_trim)
+        .saturating_sub(step.delta);
     if end <= start + 4 {
         return false;
     }
@@ -699,6 +707,7 @@ fn find_scroll_step(
     previous: &RgbaImage,
     next: &RgbaImage,
     preferred_delta: Option<u32>,
+    shift: Option<i32>,
 ) -> Option<ScrollStep> {
     if previous.dimensions() != next.dimensions() {
         return None;
@@ -708,7 +717,7 @@ fn find_scroll_step(
     if height < minimum_overlap * 3 {
         return None;
     }
-    if let Some(shift) = scanline_translation(previous, next) {
+    if let Some(shift) = shift {
         if shift < MIN_MEANINGFUL_DELTA as i32 {
             return None;
         }
@@ -957,7 +966,7 @@ fn find_expected_low_overlap_step(
     verifier: Option<&OffsetVerificationPlan>,
 ) -> Option<ScrollStep> {
     let expected = preferred_delta?;
-    if previous.dimensions() != next.dimensions() || changed_content_ratio(previous, next) < 0.08 {
+    if previous.dimensions() != next.dimensions() || !content_changed(previous, next, 80) {
         return None;
     }
     let height = previous.height();
@@ -1071,9 +1080,9 @@ fn find_scroll_step_relaxed_with_chrome(
                 if rows == 0 {
                     continue;
                 }
-                let mut scores = Vec::with_capacity(rows as usize);
+                let mut scores = [(0.0_f32, 0.0_f32); 32];
                 let mut active_rows = 0_u32;
-                for sample in 0..rows {
+                for (sample, score) in (0..rows).zip(&mut scores) {
                     let offset =
                         sample * available.saturating_sub(1) / rows.saturating_sub(1).max(1);
                     let comparison = relaxed_row_comparison(
@@ -1085,15 +1094,20 @@ fn find_scroll_step_relaxed_with_chrome(
                     if comparison.1 >= 0.015 {
                         active_rows += 1;
                     }
-                    scores.push(comparison);
+                    *score = comparison;
                 }
                 if active_rows < (rows / 10).max(2) {
                     continue;
                 }
-                scores.sort_by(|left, right| right.0.total_cmp(&left.0));
+                let scores = scores.get_mut(..rows as usize)?;
+                scores.sort_unstable_by(|left, right| right.0.total_cmp(&left.0));
                 let retained = (scores.len() * 3 / 4).max(1);
-                let content_score =
-                    scores[..retained].iter().map(|value| value.0).sum::<f32>() / retained as f32;
+                let content_score = scores
+                    .iter()
+                    .take(retained)
+                    .map(|value| value.0)
+                    .sum::<f32>()
+                    / retained as f32;
                 let continuity_bonus = preferred_delta.map_or(0.0, |preferred| {
                     let distance = preferred.abs_diff(delta);
                     let window = (height / 6).max(32);
@@ -1184,33 +1198,29 @@ fn minimum_overlap(height: u32) -> u32 {
     MIN_CONTENT_OVERLAP.max(scaled)
 }
 
-fn changed_content_ratio(previous: &RgbaImage, next: &RgbaImage) -> f32 {
+/// All callers need only a lower bound. Stop sampling once that bound is
+/// met rather than reading the entire viewport on every moving frame.
+fn content_changed(previous: &RgbaImage, next: &RgbaImage, per_mille: u64) -> bool {
     let height = previous.height().min(next.height());
+    let width = previous.width().min(next.width());
     let top = height / 8;
     let bottom = height.saturating_mul(7) / 8;
-    let mut changed = 0_u64;
-    let mut samples = 0_u64;
+    let samples = u64::from((bottom - top).div_ceil(4)) * u64::from(width.div_ceil(4));
+    let required = samples.saturating_mul(per_mille).div_ceil(1000);
+    let mut changed = 0;
     for y in (top..bottom).step_by(4) {
-        for x in (0..previous.width().min(next.width())).step_by(4) {
+        for x in (0..width).step_by(4) {
             let a = previous.get_pixel(x, y).0;
             let b = next.get_pixel(x, y).0;
-            let difference = a[..3]
-                .iter()
-                .zip(b[..3].iter())
-                .map(|(a, b)| a.abs_diff(*b))
-                .max()
-                .unwrap_or(0);
-            if difference > 4 {
+            if a.iter().zip(b).take(3).any(|(l, r)| l.abs_diff(r) > 4) {
                 changed += 1;
+                if changed >= required {
+                    return true;
+                }
             }
-            samples += 1;
         }
     }
-    if samples == 0 {
-        0.0
-    } else {
-        changed as f32 / samples as f32
-    }
+    false
 }
 
 fn patch_match_score(
@@ -1227,7 +1237,8 @@ fn patch_match_score(
         return 0.0;
     }
     let max_y = available.saturating_sub(PATCH_HEIGHT);
-    let mut block_scores = Vec::with_capacity(PATCH_ROWS as usize);
+    let mut block_scores = [0.0_f32; PATCH_ROWS as usize];
+    let mut count = 0;
     for patch in 0..PATCH_ROWS {
         let y = if PATCH_ROWS == 1 {
             0
@@ -1255,16 +1266,19 @@ fn patch_match_score(
             }
         }
         if active >= 4 {
-            block_scores.push(1.0 - difference / (active as f32 * 3.0 * 255.0));
+            if let Some(score) = block_scores.get_mut(count) {
+                *score = 1.0 - difference / (active as f32 * 3.0 * 255.0);
+                count += 1;
+            }
         }
     }
     let direct_score = direct_patch_score(previous, next, top_trim, bottom_trim, delta);
-    if block_scores.len() < 6 {
+    if count < 6 {
         return direct_score;
     }
-    block_scores.sort_by(|a, b| b.total_cmp(a));
-    let retained = (block_scores.len() * 3 / 4).max(1);
-    let structural_score = block_scores[..retained].iter().sum::<f32>() / retained as f32;
+    block_scores.sort_unstable_by(|a, b| b.total_cmp(a));
+    let retained = count * 3 / 4;
+    let structural_score = block_scores.iter().take(retained).sum::<f32>() / retained as f32;
     structural_score * 0.85 + direct_score * 0.15
 }
 
@@ -1380,11 +1394,46 @@ fn detect_fixed_top(previous: &RgbaImage, next: &RgbaImage) -> u32 {
     limit
 }
 
+// A changing clock or counter can break exact row equality inside an
+// otherwise opaque toolbar. Follow its dominant background up to a shared
+// horizontal edge, accepting only a sharp transition in both viewports.
+fn solid_footer_height(a: &RgbaImage, b: &RgbaImage, limit: u32) -> Option<u32> {
+    let height = a.height();
+    let columns = a.width().min(COLUMN_SAMPLES);
+    if columns < 8 || height == 0 {
+        return None;
+    }
+    let color = a.get_pixel(a.width() / 2, height - 1).0;
+    let fraction = |image: &RgbaImage, y: u32| {
+        let mut hits = 0;
+        for i in 0..columns {
+            let x = i * (image.width() / columns);
+            let pixel = image.get_pixel(x, y).0;
+            if (0..3).all(|c| pixel[c].abs_diff(color[c]) <= 10) {
+                hits += 1;
+            }
+        }
+        hits * 100 / columns
+    };
+    for n in 0..=limit {
+        let y = height - 1 - n;
+        let old = fraction(a, y);
+        let new = fraction(b, y);
+        if old < 72 || new < 72 {
+            return (n >= MIN_FIXED_FOOTER && old < 25 && new < 25).then_some(n);
+        }
+    }
+    None
+}
+
 fn detect_fixed_bottom(previous: &RgbaImage, next: &RgbaImage) -> u32 {
     let height = previous.height().min(next.height());
     let limit = height / 3;
     if limit < MIN_FIXED_FOOTER {
         return 0;
+    }
+    if let Some(rows) = solid_footer_height(previous, next, limit) {
+        return rows;
     }
     let mut matching_rows = 0_u32;
     let mut active_rows = 0_u32;
@@ -1398,7 +1447,16 @@ fn detect_fixed_bottom(previous: &RgbaImage, next: &RgbaImage) -> u32 {
             active_rows += 1;
         }
     }
-    if matching_rows >= MIN_FIXED_FOOTER && active_rows >= (matching_rows / 12).max(2) {
+    if matching_rows < MIN_FIXED_FOOTER {
+        return 0;
+    }
+    // An opaque, flat bar has no internal texture. Require a strong edge
+    // at the same boundary on both frames to distinguish it from whitespace.
+    let boundary = height - matching_rows;
+    let has_edge = |frame| row_comparison(frame, boundary, frame, boundary - 1).score < 0.82;
+    if active_rows >= (matching_rows / 12).max(2)
+        || (matching_rows < limit && has_edge(previous) && has_edge(next))
+    {
         matching_rows
     } else {
         0
@@ -1512,14 +1570,285 @@ fn pixel_luma(pixel: [u8; 4]) -> u8 {
         as u8
 }
 
-fn luma_plane(image: &RgbaImage) -> Vec<u8> {
-    image.pixels().map(|pixel| pixel_luma(pixel.0)).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use image::Rgba;
+
+    fn document_page(height: u32) -> RgbaImage {
+        RgbaImage::from_fn(192, height, |x, y| {
+            let n = y.wrapping_mul(0x9e37_79b9) ^ x.wrapping_mul(0x85eb_ca77);
+            Rgba([n as u8, (n >> 16) as u8, (n >> 24) as u8, 255])
+        })
+    }
+
+    #[test]
+    fn moving_scrollbar_and_rerasterized_cards_resist_wrong_wheel_estimates() {
+        let frame = |offset: u32, phase: u8| {
+            RgbaImage::from_fn(640, 400, |x, y| {
+                let row = offset + y;
+                let ink = if (50..55).contains(&x) && row % 64 < 12 {
+                    (row / 64) as u8 * 17
+                } else if x >= 630 && (y + 400 - offset / 3) % 400 < 45 {
+                    75
+                } else {
+                    ((x / 32 + row % 64) * 11 % 210) as u8
+                };
+                Rgba([ink + phase, ink + phase, ink + phase, 255])
+            })
+        };
+        let mut stitcher = DownwardStitcher::new(frame(0, 0));
+        for (y, phase) in [(93, 1), (186, 0), (144, 1), (207, 0), (297, 1), (340, 0)] {
+            stitcher.set_expected_delta(157);
+            stitcher.push(frame(y, phase));
+        }
+        let output = stitcher.finish().unwrap();
+        assert_eq!(output.height(), 740);
+        for y in 0..740 {
+            let value = output.get_pixel(52, y).0[0];
+            let expected = if y % 64 < 12 {
+                (y / 64) as u8 * 17
+            } else {
+                ((1 + y % 64) * 11 % 210) as u8
+            };
+            assert!(value.abs_diff(expected) <= 1, "row {y}");
+        }
+    }
+
+    #[test]
+    fn solid_toolbar_must_not_occlude_rows_at_every_seam() {
+        let page = document_page(500);
+        let frame = |offset| {
+            RgbaImage::from_fn(192, 200, |x, y| {
+                if y >= 180 {
+                    Rgba([15, 32, 40, 255])
+                } else {
+                    *page.get_pixel(x, y + offset)
+                }
+            })
+        };
+        let output = stitch_downward(&[frame(0), frame(50), frame(120), frame(176)]).unwrap();
+        assert_eq!(output.height(), 376);
+        assert!(output
+            .rows()
+            .take(356)
+            .zip(page.rows())
+            .all(|(a, b)| a.eq(b)));
+    }
+
+    #[test]
+    fn pending_tail_is_not_shortened_by_reversing_before_done() {
+        let page = document_page(274);
+        let frame = |y| image::imageops::crop_imm(&page, 0, y, 192, 200).to_image();
+        let mut stitcher = DownwardStitcher::new(frame(0));
+        stitcher.push(frame(74));
+        stitcher.push(frame(53));
+        assert_eq!(stitcher.finish().unwrap().height(), 274);
+    }
+
+    #[test]
+    fn narrow_identifiers_between_sparse_columns_disambiguate_repeated_cards() {
+        let page = RgbaImage::from_fn(960, 740, |x, y| {
+            let local = y % 64;
+            let marker = if (40..44).contains(&x) && local < 12 {
+                (y / 64) as u8 * 21
+            } else {
+                0
+            };
+            Rgba([(local * 3) as u8, marker, (x * 3) as u8, 255])
+        });
+        let frame = |y| image::imageops::crop_imm(&page, 0, y, 960, 400).to_image();
+        let mut stitcher = DownwardStitcher::new(frame(0));
+        for y in [93, 186, 144, 207, 297, 340] {
+            stitcher.set_expected_delta(157);
+            stitcher.push(frame(y));
+        }
+        let output = stitcher.finish().unwrap();
+        assert_eq!(output.height(), 740);
+        assert!(output == page);
+    }
+
+    #[test]
+    fn invalid_geometry_cannot_reach_pixel_reads() {
+        assert!(DownwardStitcher::new(RgbaImage::new(0, 200))
+            .finish()
+            .is_err());
+        let mut stitcher = DownwardStitcher::new(fixed_footer_frame(0));
+        assert!(!stitcher.append_with_delta(fixed_footer_frame(64), u32::MAX));
+    }
+
+    #[test]
+    fn rewind_beyond_one_screen_then_resume_does_not_reappend_history() {
+        let page = document_page(920);
+        let viewport = |y| image::imageops::crop_imm(&page, 0, y, 192, 200).to_image();
+        let mut stitcher = DownwardStitcher::new(viewport(0));
+        for y in [
+            90, 180, 270, 360, 450, 540, 190, 130, 70, 130, 220, 310, 400, 490, 580, 670, 720,
+        ] {
+            stitcher.push(viewport(y));
+        }
+        let output = stitcher.finish().unwrap();
+        assert_eq!(output.height(), page.height());
+        assert_eq!(output, page);
+    }
+
+    #[test]
+    fn a_single_unique_record_in_a_short_overlap_beats_two_repeated_cards() {
+        let frame = |offset: u32| {
+            RgbaImage::from_fn(320, 440, |x, y| {
+                if !(36..422).contains(&y) {
+                    return Rgba([15, y as u8, 30, 255]);
+                }
+                let row = y + offset;
+                let marker = if (38..52).contains(&(row % 76)) && x < 80 {
+                    (row / 76) as u8 * 13
+                } else {
+                    0
+                };
+                Rgba([(row % 76 * 3) as u8, marker, x as u8, 255])
+            })
+        };
+        assert_eq!(scanline_translation(&frame(260), &frame(560)), Some(300));
+        assert_eq!(scanline_translation(&frame(560), &frame(260)), Some(-300));
+    }
+
+    #[test]
+    fn animated_chrome_and_two_badges_cannot_advance_a_pending_list() {
+        let frame = |offset: u32, t: u32| {
+            RgbaImage::from_fn(640, 440, |x, y| {
+                if !(36..422).contains(&y) {
+                    return Rgba([15, 30, if x < 240 { (t * 32) as u8 } else { 90 }, 255]);
+                }
+                if x > 550 && ((90 + t..120 + t).contains(&y) || (200 + t..206 + t).contains(&y)) {
+                    return Rgba([150, (t * 40) as u8, 80, 255]);
+                }
+                let row = (y + offset) % 76;
+                let ink = if row < 14 && x < 400 {
+                    (x + row) as u8
+                } else if row < 32 && (55..78).contains(&x) {
+                    ((y + offset) / 76 * 13) as u8
+                } else {
+                    250
+                };
+                Rgba([ink, ink, ink, 255])
+            })
+        };
+        let mut stitcher = DownwardStitcher::new(frame(0, 0));
+        stitcher.push(frame(125, 1));
+        for t in 2..6 {
+            stitcher.push(frame(125, t));
+        }
+        assert_eq!(stitcher.resynchronizations(), 0);
+        assert_eq!(stitcher.finish().unwrap().height(), 565);
+    }
+
+    #[test]
+    fn a_moving_widget_cannot_vote_for_a_stationary_page() {
+        let frame = |offset| {
+            RgbaImage::from_fn(192, 320, |x, y| {
+                if (100..160).contains(&y) && (30..105).contains(&x) {
+                    let row: u32 = y + offset;
+                    return Rgba([(row * 13) as u8, (row ^ x) as u8, 52, 255]);
+                }
+                Rgba([if y % 28 < 4 && x < 172 { 30 } else { 245 }; 4])
+            })
+        };
+        let mut stitcher = DownwardStitcher::new(frame(0));
+        for y in [13, 29, 51] {
+            stitcher.push(frame(y));
+        }
+        assert_eq!(stitcher.finish().unwrap().height(), 320);
+    }
+
+    #[test]
+    fn changing_footer_at_first_scroll_does_not_hide_the_last_text_lines() {
+        let page = document_page(390);
+        let frame = |offset| {
+            RgbaImage::from_fn(192, 210, |x, y| {
+                if y < 192 {
+                    return *page.get_pixel(x, y + offset);
+                }
+                if (197..205).contains(&y) && (28..58).contains(&x) && offset > 0 {
+                    return Rgba([232, 239, 242, 255]);
+                }
+                Rgba([15, 32, 40, 255])
+            })
+        };
+        let result = stitch_downward(&[frame(0), frame(44), frame(103), frame(180)]).unwrap();
+        assert_eq!(result.height(), 390);
+        assert!(result
+            .rows()
+            .take(372)
+            .zip(page.rows())
+            .all(|(a, b)| a.eq(b)));
+        assert!(result
+            .rows()
+            .skip(372)
+            .zip(frame(180).rows().skip(192))
+            .all(|(a, b)| a.eq(b)));
+    }
+
+    #[test]
+    fn short_fixed_footer_is_present_exactly_once() {
+        let page = document_page(400);
+        let frame = |offset| {
+            RgbaImage::from_fn(192, 210, |x, y| {
+                if y >= 192 {
+                    return Rgba([(x * 7) as u8, 18, 42, 255]);
+                }
+                *page.get_pixel(x, y + offset)
+            })
+        };
+        let result = stitch_downward(&[frame(0), frame(44), frame(103), frame(180)]).unwrap();
+        assert_eq!(result.height(), 390);
+        assert!(result
+            .rows()
+            .take(372)
+            .zip(page.rows())
+            .all(|(a, b)| a.eq(b)));
+        assert!(result
+            .rows()
+            .skip(372)
+            .zip(frame(180).rows().skip(192))
+            .all(|(a, b)| a.eq(b)));
+    }
+
+    #[test]
+    fn periodic_rows_cannot_turn_a_small_reversal_into_a_forward_repeat() {
+        let frame = |offset| {
+            RgbaImage::from_fn(192, 320, |x, y| {
+                let row: u32 = (y + offset) % 40;
+                Rgba([(row * 6) as u8, (x * 3) as u8, (row * 5) as u8, 255])
+            })
+        };
+        let mut stitcher = DownwardStitcher::new(frame(8));
+        stitcher.set_expected_delta(32);
+        stitcher.push(frame(0));
+        assert!(!stitcher.append_with_delta(frame(0), 32));
+        assert_eq!(stitcher.finish().unwrap().height(), 320);
+    }
+
+    #[test]
+    fn an_oversized_first_step_signals_the_limit_before_done() {
+        let page = document_page(400);
+        let frame = |y| image::imageops::crop_imm(&page, 0, y, 192, 200).to_image();
+        let mut stitcher = DownwardStitcher::with_output_budget(frame(0), 192 * 4 * 260);
+        assert!(!stitcher.push(frame(80)));
+        assert!(stitcher.reached_output_limit());
+        assert!(!stitcher.has_pending_step());
+        assert_eq!(stitcher.finish().unwrap(), frame(0));
+    }
+
+    #[test]
+    fn limits_preserve_the_pending_step_that_still_fits() {
+        let page = document_page(400);
+        let frame = |y| image::imageops::crop_imm(&page, 0, y, 192, 200).to_image();
+        let mut stitcher = DownwardStitcher::with_output_budget(frame(0), 192 * 4 * 260);
+        stitcher.push(frame(45));
+        stitcher.push(frame(90));
+        assert!(stitcher.reached_output_limit());
+        assert_eq!(stitcher.finish().unwrap().height(), 245);
+    }
 
     #[test]
     fn removes_overlapping_rows() {
@@ -2070,6 +2399,25 @@ mod tests {
     }
 
     #[test]
+    fn a_gap_cannot_splice_unrelated_rows_before_the_user_scrolls_back() {
+        let page = document_page(1400);
+        let frame = |y| image::imageops::crop_imm(&page, 0, y, 192, 200).to_image();
+        let mut stitcher = DownwardStitcher::new(frame(0));
+        for y in [80, 160, 840, 905, 970, 1040, 1120] {
+            stitcher.push(frame(y));
+        }
+        assert_eq!(stitcher.output_height(), 360);
+        assert!(stitcher.resynchronizations() > 0);
+        for y in [
+            80, 160, 240, 320, 400, 480, 560, 640, 720, 800, 880, 960, 1040, 1120, 1200,
+        ] {
+            stitcher.push(frame(y));
+        }
+        assert_eq!(stitcher.resynchronizations(), 0);
+        assert!(stitcher.finish().unwrap() == page);
+    }
+
+    #[test]
     fn recovers_later_motion_after_consecutive_frames_miss_the_old_anchor() {
         let width = 240;
         let height = 300;
@@ -2090,7 +2438,8 @@ mod tests {
 
         let first = page(0, 0);
         let jumped = page(620, 1);
-        let unexpected = find_scroll_step(&first, &jumped, None);
+        let unexpected =
+            find_scroll_step(&first, &jumped, None, scanline_translation(&first, &jumped));
         assert!(unexpected.is_none(), "large jump matched: {unexpected:?}");
         let mut stitcher = DownwardStitcher::new(first);
         assert!(!stitcher.push(jumped));
@@ -2098,11 +2447,15 @@ mod tests {
         assert!(!stitcher.push(page(660, 3)));
         assert_eq!(
             stitcher.resynchronizations(),
-            0,
-            "startup realignment must not warn about a content gap"
+            1,
+            "a non-overlapping initial jump must report the gap"
         );
         assert!(!stitcher.push(page(690, 4)));
-        assert!(stitcher.push(page(720, 5)));
+        assert!(!stitcher.push(page(720, 5)));
+        assert_eq!(stitcher.output_height(), height);
+        assert!(!stitcher.push(page(30, 6)));
+        assert!(stitcher.push(page(60, 7)));
+        assert_eq!(stitcher.resynchronizations(), 0);
 
         let output = stitcher.finish().expect("later frames recover");
         assert_eq!(output.height(), height + 60);
@@ -2112,30 +2465,37 @@ mod tests {
     #[ignore = "uses real browser screenshots supplied through ETCH_STITCH_TEST_FRAMES"]
     fn stitches_real_browser_frames_from_environment() {
         let paths = std::env::var("ETCH_STITCH_TEST_FRAMES")
-            .expect("set ETCH_STITCH_TEST_FRAMES to three comma-separated image paths");
-        let frames = paths
-            .split(',')
-            .map(|path| {
-                let bytes = std::fs::read(path).expect("read browser frame");
-                image::load_from_memory(&bytes)
-                    .expect("decode browser frame")
-                    .to_rgba8()
-            })
-            .collect::<Vec<_>>();
+            .expect("set ETCH_STITCH_TEST_FRAMES to comma-separated image paths");
+        // Stream long replays instead of keeping every uncompressed frame.
+        let mut frames = paths.split(',').map(|path| {
+            let bytes = std::fs::read(path).expect("read browser frame");
+            image::load_from_memory(&bytes)
+                .expect("decode browser frame")
+                .into_rgba8()
+        });
+        let first = frames.next().expect("initial viewport");
+        let initial_height = first.height();
         let expected_delta = std::env::var("ETCH_STITCH_EXPECTED_DELTA")
             .ok()
             .and_then(|value| value.parse::<u32>().ok());
-        let mut stitcher = DownwardStitcher::new(frames[0].clone());
-        for frame in frames.iter().skip(1) {
+        let mut stitcher = DownwardStitcher::new(first);
+        for frame in frames {
             if let Some(expected_delta) = expected_delta {
                 stitcher.set_expected_delta(expected_delta as i32);
             }
-            stitcher.push(frame.clone());
+            stitcher.push(frame);
         }
         let output = stitcher
             .finish()
             .expect("real browser frames should stitch");
-        assert!(output.height() > frames[0].height());
+        assert!(output.height() > initial_height);
+        if let Ok(path) = std::env::var("ETCH_STITCH_REFERENCE") {
+            let expected = image::open(path).unwrap().to_rgba8();
+            assert_eq!(output.dimensions(), expected.dimensions());
+            for (i, (a, b)) in output.rows().zip(expected.rows()).enumerate() {
+                assert!(a.eq(b), "first different row: {i}");
+            }
+        }
         if let Ok(result_path) = std::env::var("ETCH_STITCH_TEST_OUTPUT") {
             output.save(result_path).expect("save stitched output");
         }

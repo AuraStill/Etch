@@ -53,6 +53,7 @@ int32_t etch_capture_region_signature(double x, double y, double width,
                                       char **error);
 void etch_capture_result_free(EtchCaptureResult *result);
 void etch_capture_error_free(char *error);
+bool etch_request_scroll_accessibility(void);
 int32_t etch_scroll_monitor_start(void);
 void etch_scroll_monitor_set_region(double x, double y, double width, double height);
 uint64_t etch_scroll_event_count_read(void);

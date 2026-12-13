@@ -45,7 +45,7 @@ uint32_t etch_core_debug_document(EtchDocumentHandle *handle);
 EtchStitcherHandle *etch_core_stitcher_create(uint32_t width, uint32_t height,
                                               const uint8_t *rgba,
                                               size_t length, char **error);
-/* 0 = unchanged, 1 = appended, 2 = reanchored, 3 = awaiting confirmation, negative = error. */
+/* 0 = unchanged, 1 = appended, 2 = lost overlap (trusted tail retained), 3 = awaiting confirmation, negative = error. */
 int32_t etch_core_stitcher_push(EtchStitcherHandle *handle, const uint8_t *rgba,
                                 size_t length, uint32_t width, uint32_t height,
                                 char **error);

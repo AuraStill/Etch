@@ -75,27 +75,7 @@ public final class SettingsStore {
 
     @discardableResult
     public func save(_ value: Settings) throws -> Settings {
-        guard !value.hotkey.trimmingCharacters(in: .whitespaces).isEmpty,
-              value.hotkey.count <= 80
-        else {
-            throw CocoaError(.validationMissingMandatoryProperty)
-        }
-        guard !value.colorPresets.isEmpty, value.colorPresets.count <= 18 else {
-            throw NSError(
-                domain: "Etch.Settings",
-                code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "预设颜色数量必须在 1–18 之间"]
-            )
-        }
-        _ = try HotKeyManager.parse(value.hotkey)
-        var seen = Set<String>()
-        guard value.colorPresets.allSatisfy({ seen.insert($0.hex).inserted }) else {
-            throw NSError(
-                domain: "Etch.Settings",
-                code: 2,
-                userInfo: [NSLocalizedDescriptionKey: "预设颜色不能重复"]
-            )
-        }
+        try value.validatePreferences()
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(
             atPath: value.downloadDir,
@@ -150,10 +130,16 @@ public final class HistoryStore {
             }
         }
         indexLoadError = loadError
-        loaded.removeAll {
-            !FileManager.default.fileExists(atPath: $0.imagePath)
-                || $0.width == 0
-                || $0.height == 0
+        // The index is persisted input. Only entries owned by this store
+        // may reach eviction, which also removes their files from disk.
+        var seen = Set<UUID>()
+        loaded.removeAll { entry in
+            let stem = directory.appendingPathComponent(entry.id.uuidString)
+            return entry.width == 0 || entry.height == 0
+                || entry.imagePath != stem.appendingPathExtension("png").path
+                || entry.thumbPath != stem.appendingPathExtension("thumb.png").path
+                || !Self.isRegularFile(entry.imagePath)
+                || !seen.insert(entry.id).inserted
         }
         loaded.sort { $0.createdAt > $1.createdAt }
         self.entries = Array(loaded.prefix(Self.limit))
@@ -163,12 +149,28 @@ public final class HistoryStore {
         entries
     }
 
+    nonisolated private static func isRegularFile(_ path: String) -> Bool {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: path)
+        return attributes?[.type] as? FileAttributeType == .typeRegular
+    }
+
     nonisolated public static func thumbnailCGImage(at path: String) -> CGImage? {
-        guard let source = CGImageSourceCreateWithURL(
-            URL(fileURLWithPath: path) as CFURL,
-            nil
-        ) else { return nil }
-        return CGImageSourceCreateImageAtIndex(source, 0, nil)
+        func thumbnail(_ file: URL) -> CGImage? {
+            guard isRegularFile(file.path),
+                  let source = CGImageSourceCreateWithURL(file as CFURL, nil) else { return nil }
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceThumbnailMaxPixelSize: 360,
+                kCGImageSourceShouldCacheImmediately: true,
+            ]
+            return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        }
+        let file = URL(fileURLWithPath: path)
+        if let image = thumbnail(file) { return image }
+        guard file.lastPathComponent.hasSuffix(".thumb.png") else { return nil }
+        let stem = file.deletingPathExtension().deletingPathExtension()
+        guard UUID(uuidString: stem.lastPathComponent) != nil else { return nil }
+        return thumbnail(stem.appendingPathExtension("png"))
     }
 
     @discardableResult
@@ -266,8 +268,9 @@ public final class HistoryStore {
     }
 
     nonisolated private static func removeFiles(for entry: HistoryEntry) {
-        try? FileManager.default.removeItem(atPath: entry.imagePath)
-        try? FileManager.default.removeItem(atPath: entry.thumbPath)
+        for path in [entry.imagePath, entry.thumbPath] where isRegularFile(path) {
+            try? FileManager.default.removeItem(atPath: path)
+        }
     }
 
     nonisolated private static func writeThumbnail(_ image: EtchImage, to url: URL) throws {
