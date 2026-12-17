@@ -138,7 +138,7 @@ flowchart TB
 # 构建并本地签名 native/build/Etch.app
 ./scripts/build-native.sh
 
-# 打包发布用 DMG 安装包：native/build/Etch-2.1.0-arm64.dmg
+# 生成发布镜像 native/build/Etch-2.2.0-arm64.dmg
 ./scripts/build-release.sh
 ```
 
