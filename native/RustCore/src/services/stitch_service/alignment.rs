@@ -844,7 +844,11 @@ pub(super) fn minimum_overlap(height: u32) -> u32 {
 
 /// All callers need only a lower bound. Stop sampling once that bound is
 /// met rather than reading the entire viewport on every moving frame.
-pub(super) fn content_changed(previous: &RgbaImage, next: &RgbaImage, per_mille: u64) -> bool {
+pub(super) fn content_changed(
+    previous: &RgbaImage,
+    next: &image::ImageBuffer<image::Rgba<u8>, impl std::ops::Deref<Target = [u8]>>,
+    per_mille: u64,
+) -> bool {
     let height = previous.height().min(next.height());
     let width = previous.width().min(next.width());
     let top = height / 8;

@@ -18,6 +18,7 @@ public final class EditorWindowController: NSWindowController, NSWindowDelegate 
     private let copyRecognizedText: (String) throws -> Void
     private var outputJob: (id: UUID, task: Task<EditorOutput, Error>)?
     private var isFinishing = false
+    private var archivingCopy = false
     public var onClose: (() -> Void)?
     public var onQuickPreview: ((EtchImage) -> Void)?
 
@@ -187,7 +188,7 @@ public final class EditorWindowController: NSWindowController, NSWindowDelegate 
     private func saveImage() { startOutput(.save(directory: settings.settings.downloadDir)) }
 
     private func startOutput(_ action: EditorOutputAction) {
-        guard outputJob == nil, !isFinishing else { return }
+        guard outputJob == nil, !isFinishing, !archivingCopy else { return }
         let document: AnnotationDocument
         do {
             document = try canvas.outputDocument()
@@ -255,6 +256,30 @@ public final class EditorWindowController: NSWindowController, NSWindowDelegate 
                 return
             }
             showText(text)
+        case .clipboard(let image, let payload):
+            try NativeImage.writeToPasteboard(payload)
+            PerformanceProbe.mark("clipboard_ready")
+            archivingCopy = true
+            toolbar.setBusy(true)
+            onQuickPreview?(image)
+            showFeedback("已复制到剪贴板", error: false)
+            Task { [weak self, history, png = payload.png] in
+                let archived: Bool
+                do {
+                    try await history.archiveCopy(image, png: png)
+                    archived = true
+                } catch {
+                    archived = false
+                }
+                guard let self, !self.isFinishing else { return }
+                self.archivingCopy = false
+                self.toolbar.setBusy(false)
+                if archived {
+                    self.finish(after: nil, snapshot: snapshot, delay: 0.45)
+                } else {
+                    self.showFeedback("已复制到剪贴板，但未能保存到历史记录。", error: true)
+                }
+            }
         case .image(let delivery, let archive):
             let message: String
             do {
@@ -287,11 +312,6 @@ public final class EditorWindowController: NSWindowController, NSWindowDelegate 
 
     private func deliverImage(_ delivery: EditorOutput.Delivery) throws -> String {
         switch delivery {
-        case .copy(let image, let payload):
-            try NativeImage.writeToPasteboard(payload)
-            PerformanceProbe.mark("clipboard_ready")
-            onQuickPreview?(image)
-            return "已复制到剪贴板"
         case .save(let png):
             let url = try png.commit()
             return "已保存到 \(url.lastPathComponent)"
@@ -313,7 +333,9 @@ public final class EditorWindowController: NSWindowController, NSWindowDelegate 
         }
     }
 
-    private func finish(after message: String?, snapshot: AnnotationDocument? = nil) {
+    private func finish(
+        after message: String?, snapshot: AnnotationDocument? = nil, delay: TimeInterval? = nil
+    ) {
         if let snapshot, !canvas.matchesExport(snapshot) {
             showFeedback("已导出上一版，新增修改仍在编辑器中", error: false)
             return
@@ -322,7 +344,8 @@ public final class EditorWindowController: NSWindowController, NSWindowDelegate 
         if let message {
             showFeedback(message, error: false)
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + (message == nil ? 0 : 0.45)) { [weak self] in
+        let closeDelay = delay ?? (message == nil ? 0 : 0.45)
+        DispatchQueue.main.asyncAfter(deadline: .now() + closeDelay) { [weak self] in
             guard let self else { return }
             if let snapshot, !self.canvas.matchesExport(snapshot) {
                 self.isFinishing = false

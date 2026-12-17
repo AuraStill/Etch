@@ -2,6 +2,7 @@
 #define ETCH_NATIVE_SUPPORT_H
 
 #include <CoreGraphics/CGGeometry.h>
+#include <CoreGraphics/CGImage.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -91,14 +92,12 @@ EtchScrollStreamHandle *etch_scroll_stream_start_window(
     EtchStreamStoppedCallback stopped_callback, void *context, char **error);
 void etch_scroll_stream_stop(EtchScrollStreamHandle *handle);
 
-int32_t etch_overlay_install(
-    void *owner_window, const uint8_t *rgba, size_t length, uint32_t pixel_width,
-    uint32_t pixel_height, double logical_width, double logical_height,
-    bool scroll_intent, EtchOverlayActionCallback callback, void *context,
-    char **error);
-int32_t etch_overlay_set_image(void *owner_window, const uint8_t *rgba,
-                               size_t length, uint32_t pixel_width,
-                               uint32_t pixel_height, char **error);
+// The overlay retains the immutable image. NULL is valid at install time
+// while the asynchronous WindowServer snapshot is still in flight.
+int32_t etch_overlay_install(void *owner_window, CGImageRef image,
+                             bool scroll_intent, EtchOverlayActionCallback callback,
+                             void *context, char **error);
+int32_t etch_overlay_set_image(void *owner_window, CGImageRef image, char **error);
 void etch_overlay_set_scroll_intent(void *owner_window, bool scroll_intent);
 void etch_overlay_dismiss(void *owner_window);
 

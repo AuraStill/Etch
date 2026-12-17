@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use crate::{
     domain::{Annotation, AnnotationDocument, AppError, Color},
-    services::{AnnotationService, ScrollStitcher},
+    services::{stitch_service::FrameMatch, AnnotationService, ScrollStitcher},
 };
 
 extern "C" {
@@ -71,7 +71,11 @@ impl EtchNativeBuffer {
 
     fn from_image(image: RgbaImage) -> Self {
         let (width, height) = image.dimensions();
-        let mut bytes = image.into_raw().into_boxed_slice();
+        Self::from_bytes(image.into_raw(), width, height)
+    }
+
+    fn from_bytes(bytes: Vec<u8>, width: u32, height: u32) -> Self {
+        let mut bytes = bytes.into_boxed_slice();
         let length = bytes.len();
         let data = bytes.as_mut_ptr();
         std::mem::forget(bytes);
@@ -137,6 +141,55 @@ fn checked_rgba_len(width: u32, height: u32) -> Option<usize> {
         .filter(|&bytes| bytes <= isize::MAX as usize)
 }
 
+// Only opaque RGBA can go straight from a premultiplied CGContext to PNG.
+// Leave unpremultiplication and color conversion for other images to ImageIO.
+fn clipboard_png(rgba: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
+    if rgba.chunks_exact(4).any(|pixel| pixel[3] != 255) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut bytes, width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+    encoder.set_compression(png::Compression::Fast);
+    encoder.set_filter(png::Filter::Paeth);
+    let mut writer = encoder.write_header().ok()?;
+    writer.write_image_data(rgba).ok()?;
+    writer.finish().ok()?;
+    Some(bytes)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn etch_core_clipboard_png(
+    rgba: *const u8,
+    length: usize,
+    width: u32,
+    height: u32,
+    output: *mut EtchNativeBuffer,
+) -> bool {
+    // SAFETY: caller provides a writable out-parameter or null.
+    let Some(output) = (unsafe { output.as_mut() }) else {
+        return false;
+    };
+    *output = EtchNativeBuffer::empty();
+    if rgba.is_null() || length == 0 || checked_rgba_len(width, height) != Some(length) {
+        return false;
+    }
+    let result = catch_unwind(|| {
+        // SAFETY: the caller keeps the checked input alive until return.
+        let pixels = unsafe { slice::from_raw_parts(rgba, length) };
+        clipboard_png(pixels, width, height)
+            .map(|bytes| EtchNativeBuffer::from_bytes(bytes, width, height))
+    });
+    if let Ok(Some(buffer)) = result {
+        *output = buffer;
+        true
+    } else {
+        false
+    }
+}
+
 unsafe fn decode_rgba_frame(
     rgba: *const u8,
     length: usize,
@@ -144,6 +197,19 @@ unsafe fn decode_rgba_frame(
     height: u32,
     label: &str,
 ) -> Result<RgbaImage, AppError> {
+    let frame = unsafe { borrow_rgba_frame(rgba, length, width, height, label) }?;
+    RgbaImage::from_raw(width, height, frame.into_raw().to_vec())
+        .ok_or_else(|| AppError::InvalidArg(format!("{label}像素布局无效")))
+}
+
+// SAFETY: the caller keeps the pixel allocation alive and immutable for 'a.
+unsafe fn borrow_rgba_frame<'a>(
+    rgba: *const u8,
+    length: usize,
+    width: u32,
+    height: u32,
+    label: &str,
+) -> Result<image::ImageBuffer<image::Rgba<u8>, &'a [u8]>, AppError> {
     if rgba.is_null() || width == 0 || height == 0 {
         return Err(AppError::InvalidArg(format!("{label}参数无效")));
     }
@@ -154,8 +220,8 @@ unsafe fn decode_rgba_frame(
     }
     // SAFETY: `rgba` is non-null and `length == expected` was validated without overflow;
     // caller guarantees the input buffer is readable for `length` bytes.
-    let bytes = unsafe { slice::from_raw_parts(rgba, length) }.to_vec();
-    RgbaImage::from_raw(width, height, bytes)
+    let bytes = unsafe { slice::from_raw_parts(rgba, length) };
+    image::ImageBuffer::from_raw(width, height, bytes)
         .ok_or_else(|| AppError::InvalidArg(format!("{label}像素布局无效")))
 }
 
@@ -440,7 +506,7 @@ pub unsafe extern "C" fn etch_core_stitcher_push(
     error: *mut *mut c_char,
 ) -> i32 {
     let result = catch_unwind(AssertUnwindSafe(|| {
-        let frame = unsafe { decode_rgba_frame(rgba, length, width, height, "后续帧") }?;
+        let frame = unsafe { borrow_rgba_frame(rgba, length, width, height, "后续帧") }?;
         unsafe { with_stitcher_lock(handle, |value| Ok(value.match_frame(frame) as i32)) }
     }));
     unsafe { ffi_status(result, error, "Rust 拼接器异常", |value| value) }
@@ -464,8 +530,12 @@ pub unsafe extern "C" fn etch_core_stitcher_push_owned(
         if width == 0 || height == 0 {
             return Err(AppError::InvalidArg("后续帧尺寸无效".to_owned()));
         }
-        let frame = unsafe { decode_rgba_frame(rgba, length, width, height, "后续帧") }?;
-        unsafe { with_stitcher_lock(handle, |value| Ok(i32::from(value.push(frame)))) }
+        let frame = unsafe { borrow_rgba_frame(rgba, length, width, height, "后续帧") }?;
+        unsafe {
+            with_stitcher_lock(handle, |value| {
+                Ok(i32::from(value.match_frame(frame) == FrameMatch::Appended))
+            })
+        }
     }));
     unsafe { ffi_status(result, error, "Rust 拼接器异常", |value| value) }
 }
@@ -712,6 +782,88 @@ mod tests {
                 "参数无效：文档句柄为空"
             );
             etch_core_string_free(error);
+        }
+    }
+
+    #[test]
+    fn clipboard_png_is_lossless_and_rejects_invalid_or_translucent_input() {
+        let mut output = EtchNativeBuffer::empty();
+        let mut pixels = [17, 128, 211, 255, 0, 1, 2, 255];
+        unsafe {
+            assert!(etch_core_clipboard_png(
+                pixels.as_ptr(),
+                8,
+                2,
+                1,
+                &mut output
+            ));
+            let bytes = slice::from_raw_parts(output.data, output.length);
+            let image = image::load_from_memory(bytes).unwrap().to_rgba8();
+            assert_eq!(image.dimensions(), (2, 1));
+            assert_eq!(image.as_raw(), &pixels);
+            etch_core_buffer_free(&mut output);
+
+            for (width, height, len) in [(0, 1, 0), (2, 1, 7), (u32::MAX, u32::MAX, 8)] {
+                assert!(!etch_core_clipboard_png(
+                    pixels.as_ptr(),
+                    len,
+                    width,
+                    height,
+                    &mut output
+                ));
+            }
+            assert!(!etch_core_clipboard_png(ptr::null(), 8, 2, 1, &mut output));
+            assert!(!etch_core_clipboard_png(
+                pixels.as_ptr(),
+                8,
+                2,
+                1,
+                ptr::null_mut()
+            ));
+            for offset in [3, 7] {
+                pixels[offset] = 254;
+                assert!(!etch_core_clipboard_png(
+                    pixels.as_ptr(),
+                    8,
+                    2,
+                    1,
+                    &mut output
+                ));
+                assert!(output.data.is_null());
+                pixels[offset] = 255;
+            }
+        }
+    }
+
+    #[test]
+    fn stitcher_does_not_keep_borrowed_pixels_after_push() {
+        let page = RgbaImage::from_fn(192, 290, |x, y| {
+            let n = y.wrapping_mul(0x9e37_79b9) ^ x.wrapping_mul(0x85eb_ca77);
+            image::Rgba([n as u8, (n >> 16) as u8, (n >> 24) as u8, 255])
+        });
+        let length = 192 * 240 * 4;
+        let mut next = page.as_raw()[192 * 50 * 4..].to_vec();
+        let mut output = EtchNativeBuffer::empty();
+        let mut error = ptr::null_mut();
+        unsafe {
+            let handle = etch_core_stitcher_create(192, 240, page.as_ptr(), length, &mut error);
+            assert!(!handle.is_null());
+            for _ in 0..2 {
+                let status =
+                    etch_core_stitcher_push(handle, next.as_ptr(), length, 192, 240, &mut error);
+                assert_eq!(status, FrameMatch::Pending as i32);
+            }
+            next.fill(0);
+            assert_eq!(
+                etch_core_stitcher_finish(handle, &mut output, &mut error),
+                0
+            );
+            assert_eq!(
+                slice::from_raw_parts(output.data, output.length),
+                page.as_raw()
+            );
+            etch_core_buffer_free(&mut output);
+            etch_core_stitcher_free(handle);
         }
     }
 

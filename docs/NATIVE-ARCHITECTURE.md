@@ -84,11 +84,11 @@ flowchart LR
   - `SCShareableContent` 分场景缓存策略（窗口采集绕过缓存防漏新窗口，显示器列表 5s TTL）；
   - `vImagePermuteChannels_ARGB8888` SIMD 加速 BGRA→RGBA，全局滚轮区域以 `os_unfair_lock` 同步保护。
 - `etch_overlay.m`：
-  - 全屏交互选区视图，内部通过 `CFDataCreate` + `CGDataProviderCreateWithCFData` 持有独立像素副本，消除悬垂指针隐患；
+  - 全屏选区视图通过 `CGImageRetain` 持有冻结画面，由 AppKit 背景图层提交。原生截图和专用窗口显式使用采集端的 sRGB 配置，避免提交时整屏转换。四块遮罩、两道边框、手柄及尺寸标签使用独立视图，拖选时背景不重绘。
   - 支持 8 方向拖柄、方向键微调、`NSTrackingArea` 精准光标切换与长截图一键扩展高度。
 - `etch_image.m`：
   - 使用 `ImageIO`（`CGImageDestinationCreateWithURL`）直接流式编码 PNG 到同目录临时文件后原子替换，避免超长图全量内存峰值；
-  - 剪贴板输出通过 ImageIO 同时写入无损 PNG 与 TIFF。
+  - 保留直接复制 RGBA 的 ImageIO 接口。编辑器通过 Swift `NativeImage.makePasteboardPayload` 生成 PNG 和 TIFF。内部标准 RGBA 图像在 4 至 40 MiB 时并行编码，两端范围外串行处理。Rust 仅为完全不透明的标准像素生成 PNG，使用快速无损压缩和 Paeth 过滤。透明图、外部图像或 Rust 编码失败时由 ImageIO 处理，TIFF 始终使用 ImageIO。
 
 ### 2.3 Rust 静态核心库（`native/RustCore/src/`）
 
@@ -114,9 +114,9 @@ sequenceDiagram
     participant Rust as ScrollStitcher (Rust)
 
     User->>Coord: 触发截图 (快捷键 / 首页)
-    Coord->>Ovl: 立即显示全屏选区覆盖层
+    Coord->>Ovl: 复用预建面板和控件或按需创建，立即接收选区事件
     Coord->>Cap: 等待 1 帧后抓取覆盖层下方画面 (OnScreenBelowWindow)
-    Cap-->>Ovl: 回填冻结画面 (CFData 独立持有)
+    Cap-->>Ovl: 回填冻结画面 (持有 CGImage，已确认普通截图时直接裁切)
     User->>Ovl: 框选并微调区域
 
     alt 普通截图
@@ -163,6 +163,7 @@ flowchart LR
     OutputBtn["复制 / 保存 / 钉图 / OCR"] --> Output["EditorOutput.prepare (后台任务)"]
     Output --> Raster["AnnotationRenderer.rasterize<br/>(与画布共享同一绘制路径)"]
     Raster --> Copy["PNG+TIFF 编码 -> NSPasteboard"]
+    Copy -->|成功| Archive["复用 PNG，后台写图及缩略图，主线程提交历史索引"]
     Raster --> Save["ImageIO 暂存 .etch-*.png -> 原子提交"]
     Raster --> Pin["PinWindowController 分块悬浮钉图"]
     Raster --> OCR["写入临时 RGBA -> EtchOCRHelper (mmap)"]
@@ -183,7 +184,7 @@ Etch 严格遵守 **单所有者（Single Owner）** 原则，禁止任何跨语
 flowchart TD
     A["ScreenCaptureKit CVPixelBuffer (C 锁读)"] -->|"vImage 拷贝到 malloc 缓冲区"| B["EtchStreamFrameCallback (转移所有权)"]
     B -->|"Data(bytesNoCopy:deallocator:.free)"| C["Swift EtchImage"]
-    C -->|"slice 只读借用 + Rust Vec 拷贝"| D["Rust ScrollStitcher"]
+    C -->|"借用像素判定变化，需保留时转为 Rust 自有像素"| D["Rust ScrollStitcher"]
     D -->|"into_boxed_slice + mem::forget -> EtchNativeBuffer"| E["Swift RustBufferOwner"]
     E -->|"deinit 调用 etch_core_buffer_free"| F["Rust 分配器安全释放"]
 ```
@@ -191,9 +192,9 @@ flowchart TD
 | 边界方向 | 分配方 | 释放方 | 保障机制 |
 | --- | --- | --- | --- |
 | `etch_capture.m` → Swift | C `malloc` | Swift `Data(deallocator: .free)` / `etch_capture_result_free` | `EtchCaptureResult` 移交后立即清零原指针 |
-| Swift → `etch_overlay.m` | Swift `Data` | ObjC `CFDataRef` 独立副本（`CGDataProviderRelease`） | ObjC 不借用 Swift 栈/临时指针 |
+| Swift → `etch_overlay.m` | Swift `CGImage` | ObjC 替换图像或销毁时调用 `CGImageRelease` | `CGImageRetain` 保持数据提供者存活 |
 | C `malloc` → Rust (`push_owned`) | C `malloc` | Rust `CMallocGuard::drop` 调用 C `free` | 绝不把 C 指针交给 `Vec::from_raw_parts` |
-| Rust → Swift (`finish` / `preview`) | Rust `Box<[u8]>` | Swift `RustBufferOwner.deinit` → `etch_core_buffer_free` | 零拷贝持有多兆字节长图直至 `CGImage` 销毁 |
+| Rust → Swift (`finish` / `preview` / `clipboard_png`) | Rust `Box<[u8]>` | Swift `RustBufferOwner.deinit` → `etch_core_buffer_free` | Swift `Data` 通过自定义释放器接管缓冲区 |
 | Swift → `EtchOCRHelper` | 临时文件 | `OCREngine` `defer` 删除临时文件 | 子进程只读 `.mappedIfSafe`，无管道死锁 |
 
 ---

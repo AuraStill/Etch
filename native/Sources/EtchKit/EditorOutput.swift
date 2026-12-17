@@ -27,7 +27,6 @@ enum EditorOutputAction: Sendable {
 
 enum EditorOutput: Sendable {
     enum Delivery: Sendable {
-        case copy(EtchImage, NativePasteboardPayload)
         case save(ImageExport.PendingPNG)
         case pin(EtchImage)
 
@@ -36,6 +35,7 @@ enum EditorOutput: Sendable {
         }
     }
 
+    case clipboard(EtchImage, NativePasteboardPayload)
     case image(Delivery, Result<HistoryStore.PreparedEntry, Error>)
     case text(String?)
 
@@ -51,8 +51,8 @@ enum EditorOutput: Sendable {
         switch action {
         case .copy:
             let payload = try NativeImage.makePasteboardPayload(image)
-            delivery = .copy(image, payload)
-            writeArchivePNG = { try payload.png.write(to: $0) }
+            try Task.checkCancellation()
+            return .clipboard(image, payload)
         case .save(let directory):
             let png = try ImageExport.prepare(image, in: directory)
             delivery = .save(png)

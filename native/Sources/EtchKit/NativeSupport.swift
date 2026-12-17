@@ -4,6 +4,7 @@ import CoreGraphics
 import CoreVideo
 import Foundation
 import ImageIO
+import os
 
 public enum NativeCaptureError: LocalizedError {
     case failed(String)
@@ -320,10 +321,34 @@ public enum NativeImage {
     public static func makePasteboardPayload(
         _ image: EtchImage
     ) throws -> NativePasteboardPayload {
-        NativePasteboardPayload(
-            png: try encodedData(image.cgImage, type: "public.png"),
-            tiff: try encodedData(image.cgImage, type: "public.tiff")
-        )
+        // A 4K TIFF alone is ~32 MiB. Overlap the two independent codecs
+        // for typical screen captures, but cap peak memory on long scrolls.
+        let bytes = image.rgba.count
+        guard image.hasCanonicalPixels, (4 * 1024 * 1024...40 * 1024 * 1024).contains(bytes) else {
+            return try NativePasteboardPayload(
+                png: clipboardPNG(image), tiff: encodedData(image.cgImage, type: "public.tiff")
+            )
+        }
+        let results = OSAllocatedUnfairLock(initialState: (
+            png: Result<Data, Error>?.none, tiff: Result<Data, Error>?.none
+        ))
+        DispatchQueue.concurrentPerform(iterations: 2) { index in
+            if index == 0 {
+                let png = Result { try clipboardPNG(image) }
+                results.withLock { $0.png = png }
+            } else {
+                let tiff = Result { try encodedData(image.cgImage, type: "public.tiff") }
+                results.withLock { $0.tiff = tiff }
+            }
+        }
+        guard case let (png?, tiff?) = results.withLock({ $0 }) else {
+            throw NativeCaptureError.failed("无法编码剪贴板图像")
+        }
+        return try NativePasteboardPayload(png: png.get(), tiff: tiff.get())
+    }
+
+    private static func clipboardPNG(_ image: EtchImage) throws -> Data {
+        try RustClipboard.png(image) ?? encodedData(image.cgImage, type: "public.png")
     }
 
     public static func writeToPasteboard(
@@ -398,7 +423,30 @@ public enum NativeImage {
         guard !clipped.isNull, !clipped.isEmpty else {
             throw NativeCaptureError.failed("截图区域超出图像范围")
         }
-        let crop = clipped.integral
+        let crop = clipped.integral.intersection(bounds)
+        if image.hasCanonicalPixels {
+            if crop == bounds { return (image, crop) }
+            // Copy complete rows straight from the frozen raster. The cropped
+            // image must not keep an entire display alive in the editor.
+            let width = Int(crop.width), height = Int(crop.height)
+            let stride = Int(image.width) * 4
+            let start = Int(crop.minY) * stride + Int(crop.minX) * 4
+            let row = width * 4
+            var data = Data(count: row * height)
+            try data.withUnsafeMutableBytes { destination in
+                try image.rgba.withUnsafeBytes { source in
+                    guard let dst = destination.baseAddress, let src = source.baseAddress,
+                          start + (height - 1) * stride + row <= source.count
+                    else { throw NativeCaptureError.failed("截图像素范围无效") }
+                    for y in 0..<height {
+                        memcpy(dst + y * row, src + start + y * stride, row)
+                    }
+                }
+            }
+            guard let image = EtchImage(rgba: data, width: UInt32(width), height: UInt32(height))
+            else { throw NativeCaptureError.failed("无法裁切截图") }
+            return (image, crop)
+        }
         guard let cropped = image.cgImage.cropping(to: crop),
               let data = pixelData(from: cropped),
               let result = RustStitcher.makeImage(
@@ -579,17 +627,33 @@ public final class NativeOverlay {
     public typealias ActionHandler = (Action, CaptureRect) -> Void
 
     private let window: NSWindow
-    private let handler: ActionHandler
+    private var handler: ActionHandler?
+    private let initialScrollIntent: Bool
     private var installed = false
 
-    public init(
+    // etch_capture.m renders the snapshot into sRGB pixels. Give the
+    // overlay and its image the same explicit profile so Core Animation
+    // doesn't convert the entire display on the main thread at commit.
+    private static func background(_ image: EtchImage) -> CGImage {
+        guard image.hasCanonicalPixels, let srgb = CGColorSpace(name: CGColorSpace.sRGB) else {
+            return image.cgImage
+        }
+        return image.cgImage.copy(colorSpace: srgb) ?? image.cgImage
+    }
+
+    public convenience init(
         window: NSWindow,
         image: EtchImage?,
         scrollIntent: Bool,
         handler: @escaping ActionHandler
     ) throws {
+        try self.init(window: window, image: image, scrollIntent: scrollIntent)
+        present(scrollIntent: scrollIntent, handler: handler)
+    }
+
+    init(window: NSWindow, image: EtchImage?, scrollIntent: Bool) throws {
         self.window = window
-        self.handler = handler
+        initialScrollIntent = scrollIntent
         var error: UnsafeMutablePointer<CChar>?
         let context = Unmanaged.passUnretained(self).toOpaque()
         let callback: EtchOverlayActionCallback = {
@@ -600,48 +664,28 @@ public final class NativeOverlay {
                 .takeUnretainedValue()
             let resolved = Action(rawValue: action) ?? .cancel
             DispatchQueue.main.async {
-                overlay.handler(
+                overlay.handler?(
                     resolved,
                     CaptureRect(x: x, y: y, w: width, h: height)
                 )
             }
         }
-        let status: Int32
-        if let image {
-            status = image.rgba.withUnsafeBytes { raw in
-                etch_overlay_install(
-                    Unmanaged.passUnretained(window).toOpaque(),
-                    raw.bindMemory(to: UInt8.self).baseAddress,
-                    raw.count,
-                    image.width,
-                    image.height,
-                    window.frame.width,
-                    window.frame.height,
-                    scrollIntent,
-                    callback,
-                    context,
-                    &error
-                )
-            }
-        } else {
-            status = etch_overlay_install(
-                Unmanaged.passUnretained(window).toOpaque(),
-                nil,
-                0,
-                0,
-                0,
-                window.frame.width,
-                window.frame.height,
-                scrollIntent,
-                callback,
-                context,
-                &error
-            )
-        }
+        window.colorSpace = .sRGB
+        let status = etch_overlay_install(
+            Unmanaged.passUnretained(window).toOpaque(), image.map(Self.background),
+            scrollIntent, callback, context, &error
+        )
         guard status == 0 else {
             throw NativeCaptureError.failed(nativeError(error))
         }
         installed = true
+    }
+
+    func present(scrollIntent: Bool, handler: @escaping ActionHandler) {
+        self.handler = handler
+        if initialScrollIntent != scrollIntent {
+            etch_overlay_set_scroll_intent(Unmanaged.passUnretained(window).toOpaque(), scrollIntent)
+        }
         window.makeKeyAndOrderFront(nil)
     }
 
@@ -664,16 +708,9 @@ public final class NativeOverlay {
     public func updateImage(_ image: EtchImage) throws {
         guard installed else { throw NativeCaptureError.failed("截图会话已结束") }
         var error: UnsafeMutablePointer<CChar>?
-        let status = image.rgba.withUnsafeBytes { raw in
-            etch_overlay_set_image(
-                Unmanaged.passUnretained(window).toOpaque(),
-                raw.bindMemory(to: UInt8.self).baseAddress,
-                raw.count,
-                image.width,
-                image.height,
-                &error
-            )
-        }
+        let status = etch_overlay_set_image(
+            Unmanaged.passUnretained(window).toOpaque(), Self.background(image), &error
+        )
         guard status == 0 else {
             throw NativeCaptureError.failed(nativeError(error))
         }

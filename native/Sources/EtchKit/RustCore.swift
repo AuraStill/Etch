@@ -307,20 +307,9 @@ public final class RustStitcher {
     }
 
     private func makeImage(from buffer: EtchNativeBuffer) throws -> EtchImage {
-        guard let pointer = buffer.data else {
+        guard let data = RustBufferOwner.take(buffer) else {
             throw RustCoreError.failure("Rust 图像缓冲为空")
         }
-        let owner = RustBufferOwner(buffer)
-        let data = Data(
-            bytesNoCopy: pointer,
-            count: buffer.length,
-            deallocator: .custom { _, _ in
-                // Data owns the Rust allocation until EtchImage and its
-                // CGDataProvider are released. This avoids duplicating a
-                // potentially multi-megapixel final image.
-                withExtendedLifetime(owner) {}
-            }
-        )
         guard let image = Self.makeImage(
             data: data,
             width: buffer.width,
@@ -352,34 +341,35 @@ public final class RustStitcher {
     }
 
     public static func makeImage(data: Data, width: UInt32, height: UInt32) -> EtchImage? {
-        guard width > 0, height > 0 else {
-            return nil
+        EtchImage(rgba: data, width: width, height: height)
+    }
+}
+
+enum RustClipboard {
+    static func png(_ image: EtchImage) -> Data? {
+        guard image.hasCanonicalPixels else { return nil }
+        var buffer = EtchNativeBuffer()
+        let encoded = image.rgba.withUnsafeBytes { bytes in
+            etch_core_clipboard_png(bytes.bindMemory(to: UInt8.self).baseAddress,
+                                    bytes.count, image.width, image.height, &buffer)
         }
-        guard let layout = RGBALayout(width: Int(width), height: Int(height)),
-              data.count == layout.byteCount else { return nil }
-        guard let provider = CGDataProvider(data: data as CFData) else { return nil }
-        guard let image = CGImage(
-            width: Int(width),
-            height: Int(height),
-            bitsPerComponent: 8,
-            bitsPerPixel: 32,
-            bytesPerRow: layout.rowBytes,
-            space: CGColorSpace.etchDeviceRGB,
-            bitmapInfo: CGBitmapInfo.etchRGBA,
-            provider: provider,
-            decode: nil,
-            shouldInterpolate: false,
-            intent: .defaultIntent
-        ) else { return nil }
-        return EtchImage(cgImage: image, rgba: data, width: width, height: height)
+        return encoded ? RustBufferOwner.take(buffer) : nil
     }
 }
 
 private final class RustBufferOwner {
     private var buffer: EtchNativeBuffer
 
-    init(_ buffer: EtchNativeBuffer) {
+    private init(_ buffer: EtchNativeBuffer) {
         self.buffer = buffer
+    }
+
+    static func take(_ buffer: EtchNativeBuffer) -> Data? {
+        let owner = RustBufferOwner(buffer)
+        guard let pointer = buffer.data, buffer.length > 0 else { return nil }
+        return Data(bytesNoCopy: pointer, count: buffer.length, deallocator: .custom { _, _ in
+            withExtendedLifetime(owner) {}
+        })
     }
 
     deinit {

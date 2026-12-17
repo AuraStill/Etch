@@ -181,6 +181,80 @@ final class WindowTests: AppKitTestCase {
         XCTAssertNoThrow(try overlay.updateImage(image))
     }
 
+    func testPrewarmingDoesNotOrderInOrRequestCapture() {
+        let coordinator = CaptureCoordinator(ensurePermission: {
+            XCTFail("Prewarming must not request permission")
+            return false
+        }, displayUnderMouse: { nil }) { _, _ in
+            XCTFail("Prewarming must not capture")
+            throw CocoaError(.userCancelled)
+        }
+        let window = coordinator.prepareOverlayWindow()
+        let prepared = window.contentView?.subviews.first
+        XCTAssertNotNil(prepared)
+        XCTAssertTrue(window === coordinator.prepareOverlayWindow())
+        XCTAssertTrue(prepared === window.contentView?.subviews.first)
+        XCTAssertFalse(window.isVisible)
+        XCTAssertFalse(coordinator.isActive)
+    }
+
+    func testPrewarmedOverlayCanSwitchToScrollAndDiscardItsSession() throws {
+        let frame = CGRect(x: 0, y: 0, width: 540, height: 390)
+        let coordinator = CaptureCoordinator(ensurePermission: { true }, displayUnderMouse: {
+            .init(appKitFrame: frame, quartzFrame: frame)
+        }) { _, _ in
+            XCTFail("Immediate cancellation must skip the scheduled snapshot")
+            throw CocoaError(.userCancelled)
+        }
+        let window = coordinator.prepareOverlayWindow()
+        let prepared = try XCTUnwrap(window.contentView?.subviews.first)
+        coordinator.begin(.scroll)
+        XCTAssertTrue(window.firstResponder === prepared)
+        XCTAssertTrue(allSubviews(of: prepared).compactMap { $0 as? NSTextField }
+            .contains { $0.stringValue.contains("框选滚动内容") })
+        coordinator.cancelScrollCapture()
+        XCTAssertFalse(window.isVisible)
+        XCTAssertNil(prepared.superview)
+        let next = try XCTUnwrap(coordinator.prepareOverlayWindow().contentView?.subviews.first)
+        XCTAssertFalse(prepared === next)
+        XCTAssertTrue(allSubviews(of: next).compactMap { $0 as? NSTextField }
+            .contains { $0.stringValue.contains("拖动框选区域") })
+    }
+
+    func testOverlayDragKeepsFrozenBackgroundAndUpdatesBadge() throws {
+        let (overlay, view) = try makeOverlay { _, _ in }
+        defer { overlay.dismiss() }
+        sendMouse(.leftMouseDown, to: view, at: CGPoint(x: 30, y: 60))
+        sendMouse(.leftMouseDragged, to: view, at: CGPoint(x: 150, y: 160))
+        let badge = try XCTUnwrap(allSubviews(of: view).first { $0.className == "EtchSizeBadge" })
+        XCTAssertEqual(badge.value(forKey: "dimensions") as? String, "120 × 100 点")
+        var bytes = Data(repeating: 255, count: 840 * 640 * 4)
+        bytes[0] = 18
+        bytes[1] = 142
+        bytes[2] = 210
+        try overlay.updateImage(XCTUnwrap(EtchImage(rgba: bytes, width: 840, height: 640)))
+        view.displayIfNeeded()
+        CATransaction.flush()
+        let background = try XCTUnwrap(view.layer?.contents as AnyObject?)
+        XCTAssertEqual(view.window?.colorSpace, .sRGB)
+        XCTAssertEqual(CFGetTypeID(background), CGImage.typeID)
+        if CFGetTypeID(background) == CGImage.typeID {
+            let displayed = background as! CGImage
+            XCTAssertEqual(displayed.colorSpace?.name, CGColorSpace.sRGB)
+            XCTAssertEqual(NativeImage.pixelData(from: displayed), bytes)
+        }
+        XCTAssertEqual(badge.value(forKey: "dimensions") as? String, "240 × 200 px")
+        sendMouse(.leftMouseDragged, to: view, at: CGPoint(x: 170, y: 180))
+        XCTAssertFalse(view.layer?.needsDisplay() ?? true)
+        CATransaction.flush()
+        XCTAssertTrue(view.layer?.contents as AnyObject? === background)
+        XCTAssertEqual(badge.value(forKey: "dimensions") as? String, "280 × 240 px")
+        let shades = try XCTUnwrap(badge.superview).subviews.prefix(4)
+        let covered = shades.reduce(CGFloat.zero) { $0 + $1.frame.width * $1.frame.height }
+        XCTAssertEqual(covered, 420 * 320 - 140 * 120)
+        XCTAssertTrue(view.hitTest(view.convert(CGPoint(x: 32, y: 61), to: view.superview)) === view)
+    }
+
     func testCaptureSelectionRemainsAdjustableAndConfirmsOnce() throws {
         let confirmed = expectation(description: "selection confirmed")
         confirmed.assertForOverFulfill = true
@@ -1001,7 +1075,11 @@ final class WindowTests: AppKitTestCase {
             finished.fulfill()
         }
 
+        let warmedPanel = coordinator.prepareOverlayWindow()
+        let prepared = try XCTUnwrap(warmedPanel.contentView?.subviews.first)
         coordinator.begin(.normal)
+        XCTAssertTrue(warmedPanel.contentView?.subviews.first === prepared)
+        XCTAssertEqual(prepared.bounds.size, appKitFrame.size)
         wait(for: [firstStarted], timeout: 1)
         coordinator.cancelScrollCapture()
         coordinator.begin(.normal)

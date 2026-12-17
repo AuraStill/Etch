@@ -22,6 +22,12 @@ typedef struct {
 char *etch_core_version(void);
 void etch_core_string_free(char *value);
 
+/* Borrow tightly packed premultiplied RGBA for this call only. On success
+   release output with etch_core_buffer_free. False requests ImageIO fallback. */
+bool etch_core_clipboard_png(const uint8_t *rgba, size_t length,
+                              uint32_t width, uint32_t height,
+                              EtchNativeBuffer *output);
+
 EtchDocumentHandle *etch_core_document_create(uint32_t width, uint32_t height,
                                               char **error);
 void etch_core_document_free(EtchDocumentHandle *handle);

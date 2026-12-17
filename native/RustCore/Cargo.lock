@@ -68,6 +68,7 @@ name = "etch-core"
 version = "2.3.0"
 dependencies = [
  "image",
+ "png",
  "serde",
  "serde_json",
  "tempfile",

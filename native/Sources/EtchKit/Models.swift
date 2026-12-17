@@ -293,12 +293,33 @@ public struct EtchImage: @unchecked Sendable {
     public let rgba: Data
     public let width: UInt32
     public let height: UInt32
+    // Only the internal constructor guarantees tightly packed device-RGB
+    // pixels matching the CGImage. External images keep the CoreGraphics path.
+    let hasCanonicalPixels: Bool
 
     public init(cgImage: CGImage, rgba: Data, width: UInt32, height: UInt32) {
         self.cgImage = cgImage
         self.rgba = rgba
         self.width = width
         self.height = height
+        hasCanonicalPixels = false
+    }
+
+    init?(rgba: Data, width: UInt32, height: UInt32) {
+        guard let layout = RGBALayout(width: Int(width), height: Int(height)),
+              rgba.count == layout.byteCount,
+              let provider = CGDataProvider(data: rgba as CFData),
+              let image = CGImage(
+                width: Int(width), height: Int(height), bitsPerComponent: 8,
+                bitsPerPixel: 32, bytesPerRow: layout.rowBytes,
+                space: CGColorSpace.etchDeviceRGB, bitmapInfo: .etchRGBA,
+                provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
+              ) else { return nil }
+        self.cgImage = image
+        self.rgba = rgba
+        self.width = width
+        self.height = height
+        hasCanonicalPixels = true
     }
 
     public var pixelSize: CGSize {

@@ -5,7 +5,7 @@ mod alignment;
 mod registration;
 use alignment::{content_changed, patch_step, verify_step, Evidence};
 use image::RgbaImage;
-use registration::OutputHistory;
+use registration::{OutputHistory, Viewport};
 use std::collections::VecDeque;
 
 use crate::domain::AppError;
@@ -71,20 +71,20 @@ pub(crate) enum FrameMatch {
 
 struct Endpoints {
     active: Edge,
-    latest: RgbaImage,
-    other: Option<RgbaImage>,
+    latest: Viewport,
+    other: Option<Viewport>,
 }
 
 impl Endpoints {
     fn new(first: RgbaImage) -> Self {
         Self {
             active: Edge::Bottom,
-            latest: first,
+            latest: first.into(),
             other: None,
         }
     }
 
-    fn at(&self, edge: Edge) -> &RgbaImage {
+    fn at(&self, edge: Edge) -> &Viewport {
         if edge == self.active {
             &self.latest
         } else {
@@ -92,7 +92,7 @@ impl Endpoints {
         }
     }
 
-    fn extend(&mut self, edge: Edge, frame: RgbaImage) {
+    fn extend(&mut self, edge: Edge, frame: Viewport) {
         let old = std::mem::replace(&mut self.latest, frame);
         if self.active != edge || self.other.is_none() {
             self.other = Some(old);
@@ -121,7 +121,7 @@ pub struct ScrollStitcher {
 
 struct PendingStep {
     edge: Edge,
-    frame: RgbaImage,
+    frame: Viewport,
     step: ScrollStep,
 }
 
@@ -162,7 +162,7 @@ impl ScrollStitcher {
         self.pending.as_ref().map_or(self.ends.active, |p| p.edge)
     }
 
-    fn anchor(&self, edge: Edge) -> &RgbaImage {
+    fn anchor(&self, edge: Edge) -> &Viewport {
         if let Some(pending) = &self.pending {
             if pending.edge == edge {
                 return &pending.frame;
@@ -175,7 +175,15 @@ impl ScrollStitcher {
         self.match_frame(frame) == FrameMatch::Appended
     }
 
-    pub(crate) fn match_frame(&mut self, frame: RgbaImage) -> FrameMatch {
+    // FFI supplies a borrowed slice, native Rust callers an owned Vec.
+    // Inspect stationary frames in place. Only persist owned pixels.
+    pub(crate) fn match_frame<C>(
+        &mut self,
+        frame: image::ImageBuffer<image::Rgba<u8>, C>,
+    ) -> FrameMatch
+    where
+        C: std::ops::Deref<Target = [u8]> + AsRef<[u8]> + Into<Vec<u8>>,
+    {
         self.last_step = None;
         let expected = self.expected_delta.take();
         if self.reached_output_limit() || frame.dimensions() != self.ends.latest.dimensions() {
@@ -186,6 +194,7 @@ impl ScrollStitcher {
             if self.matched_frames == 0
                 && self.pending.is_none()
                 && !self.detached
+                && self.ends.latest.as_raw().as_slice() != frame.as_raw().as_ref()
                 && self
                     .ends
                     .latest
@@ -193,7 +202,7 @@ impl ScrollStitcher {
                     .zip(frame.iter())
                     .all(|(a, b)| a.abs_diff(*b) <= 3)
             {
-                self.ends.latest = frame;
+                self.ends.latest = frame.into();
             }
             self.unmatched_frames = 0;
             return if self.pending.is_some() {
@@ -202,6 +211,7 @@ impl ScrollStitcher {
                 FrameMatch::Unchanged
             };
         }
+        let frame = Viewport::from(frame);
         let (edge, step) = match self.register(&frame, expected) {
             Registration::Extend(edge, step) => (edge, step),
             Registration::Covered => {
@@ -234,7 +244,7 @@ impl ScrollStitcher {
         FrameMatch::Pending
     }
 
-    fn register(&mut self, frame: &RgbaImage, expected: Option<u32>) -> Registration {
+    fn register(&mut self, frame: &Viewport, expected: Option<u32>) -> Registration {
         let near = self.leading_edge();
         let shared = self.ends.other.is_none() && self.pending.is_none();
         let span = self.output_height().saturating_sub(frame.height())
@@ -253,7 +263,7 @@ impl ScrollStitcher {
             }
             let anchor = self.anchor(edge);
             let prior = previous.filter(|_| edge == near).map(|d| edge.signed(d));
-            let Some(shift) = registration::translation(anchor, frame, prior) else {
+            let Some(shift) = registration::viewport_translation(anchor, frame, prior) else {
                 continue;
             };
             let distance = shift.unsigned_abs();
@@ -316,7 +326,7 @@ impl ScrollStitcher {
             }
     }
 
-    fn append_step(&mut self, edge: Edge, frame: RgbaImage, step: ScrollStep) -> bool {
+    fn append_step(&mut self, edge: Edge, frame: Viewport, step: ScrollStep) -> bool {
         let top = self.trim(Edge::Top, step);
         let bottom = self.trim(Edge::Bottom, step);
         if step.delta < MIN_MEANINGFUL_DELTA || step.delta + top + bottom >= frame.height() {
@@ -482,7 +492,7 @@ impl ScrollStitcher {
         if matches!(evidence, Evidence::Estimate(_)) && self.already_captured(&frame) {
             return false;
         }
-        let appended = self.append_step(edge, frame, step);
+        let appended = self.append_step(edge, frame.into(), step);
         if appended {
             self.pending = None;
         }

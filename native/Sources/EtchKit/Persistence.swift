@@ -226,6 +226,16 @@ public final class HistoryStore {
         return PreparedEntry(entry: entry)
     }
 
+    // A successful pasteboard write owns the archive job, even if the
+    // originating editor is closed before the thumbnail is ready.
+    func archiveCopy(_ image: EtchImage, png: Data) async throws {
+        let directory = self.directory
+        let prepared = try await Task.detached(priority: .utility) {
+            try Self.prepare(image, in: directory) { try png.write(to: $0) }
+        }.value
+        try addPrepared(prepared)
+    }
+
     @discardableResult
     func addPrepared(_ prepared: PreparedEntry) throws -> HistoryEntry {
         do {

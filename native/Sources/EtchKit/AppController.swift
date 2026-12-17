@@ -36,6 +36,9 @@ public final class AppController: NSObject {
         PerformanceProbe.mark("app_launch")
         showHome()
         PerformanceProbe.mark("home_ready")
+        DispatchQueue.main.async { [weak self] in
+            self?.captureCoordinator.prepareOverlayWindow()
+        }
     }
 
     public func applicationShouldTerminateAfterLastWindowClosed() -> Bool {

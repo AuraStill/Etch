@@ -659,7 +659,7 @@ fn a_late_footer_detection_trims_only_the_latest_output_tail() {
     let mut stitcher = ScrollStitcher::new(fixed_footer_frame(0));
     assert!(stitcher.append_step(
         Edge::Bottom,
-        fixed_footer_frame(24),
+        fixed_footer_frame(24).into(),
         ScrollStep {
             top_trim: 16,
             delta: 24,

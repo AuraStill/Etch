@@ -3,6 +3,36 @@
 use super::Edge;
 use image::RgbaImage;
 use std::collections::{HashMap, VecDeque};
+use std::sync::OnceLock;
+
+// Keep row fingerprints with their immutable pixels. Promotion of a pending
+// frame and swapping endpoints both move the cache with the viewport.
+pub(super) struct Viewport {
+    pixels: RgbaImage,
+    rows: OnceLock<Vec<u64>>,
+}
+
+impl<C> From<image::ImageBuffer<image::Rgba<u8>, C>> for Viewport
+where
+    C: std::ops::Deref<Target = [u8]> + Into<Vec<u8>>,
+{
+    fn from(image: image::ImageBuffer<image::Rgba<u8>, C>) -> Self {
+        let pixels = RgbaImage::from_raw(image.width(), image.height(), image.into_raw().into())
+            .expect("validated RGBA layout");
+        Self {
+            pixels,
+            rows: OnceLock::new(),
+        }
+    }
+}
+
+impl std::ops::Deref for Viewport {
+    type Target = RgbaImage;
+
+    fn deref(&self) -> &RgbaImage {
+        &self.pixels
+    }
+}
 
 #[derive(Default)]
 struct Votes {
@@ -353,11 +383,31 @@ pub(super) fn translation(
     next: &RgbaImage,
     last: Option<i32>,
 ) -> Option<i32> {
+    translation_with_rows(previous, next, last, &OnceLock::new(), &OnceLock::new())
+}
+
+pub(super) fn viewport_translation(
+    previous: &Viewport,
+    next: &Viewport,
+    last: Option<i32>,
+) -> Option<i32> {
+    translation_with_rows(previous, next, last, &previous.rows, &next.rows)
+}
+
+fn translation_with_rows(
+    previous: &RgbaImage,
+    next: &RgbaImage,
+    last: Option<i32>,
+    previous_rows: &OnceLock<Vec<u64>>,
+    next_rows: &OnceLock<Vec<u64>>,
+) -> Option<i32> {
     if previous.dimensions() != next.dimensions() || previous.height() < 32 || previous.width() < 24
     {
         return None;
     }
-    if let Some(shift) = consensus(&sparse_rows(previous), &sparse_rows(next)).filter(|&s| s != 0) {
+    let old = previous_rows.get_or_init(|| sparse_rows(previous));
+    let new = next_rows.get_or_init(|| sparse_rows(next));
+    if let Some(shift) = consensus(old, new).filter(|&s| s != 0) {
         return Some(shift);
     }
     let stride = previous.width() as usize * 4;

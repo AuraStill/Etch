@@ -130,7 +130,10 @@ public final class CaptureCoordinator {
                     PerformanceProbe.mark("capture_image_ready")
                     self.screenImage = image
                     do {
-                        try overlay.updateImage(image)
+                        if self.pendingAction?.0 != .confirm {
+                            try overlay.updateImage(image)
+                            PerformanceProbe.mark("overlay_image_installed")
+                        }
                     } catch {
                         self.fail(error)
                         return
@@ -156,20 +159,26 @@ public final class CaptureCoordinator {
         }
     }
 
-    private func presentOverlay(frame: CGRect, captureID: UUID) {
-        NSApplication.shared.unhideWithoutActivation()
-        let window: NSPanel
-        if let existing = overlayWindow {
-            window = existing
-        } else {
-            window = OverlayWindow(
-                contentRect: frame,
-                styleMask: [.borderless, .nonactivatingPanel],
-                backing: .buffered,
-                defer: false
-            )
-            overlayWindow = window
+    // Build the controls in a hidden panel. There is no snapshot or input
+    // handler until begin() grants the capture a fresh session identity.
+    @discardableResult
+    func prepareOverlayWindow() -> NSPanel {
+        let window = captureWindow(frame: CGRect(x: 0, y: 0, width: 640, height: 480))
+        if !isActive, overlay == nil {
+            overlay = try? NativeOverlay(window: window, image: nil, scrollIntent: false)
         }
+        return window
+    }
+
+    private func captureWindow(frame: CGRect) -> NSPanel {
+        if let overlayWindow { return overlayWindow }
+        let window = OverlayWindow(
+            contentRect: frame,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        overlayWindow = window
         window.level = .screenSaver
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         window.backgroundColor = .clear
@@ -187,13 +196,18 @@ public final class CaptureCoordinator {
             content.layer?.backgroundColor = NSColor.clear.cgColor
             window.contentView = content
         }
+        return window
+    }
+
+    private func presentOverlay(frame: CGRect, captureID: UUID) {
+        NSApplication.shared.unhideWithoutActivation()
+        let window = captureWindow(frame: frame)
         window.setFrame(frame, display: false)
         do {
-            overlay = try NativeOverlay(
-                window: window,
-                image: nil,
-                scrollIntent: intent == .scroll
-            ) { [weak self] action, rect in
+            // Launch may still be in progress, or prewarming may have failed.
+            let view = try overlay ?? NativeOverlay(window: window, image: nil, scrollIntent: intent == .scroll)
+            overlay = view
+            view.present(scrollIntent: intent == .scroll) { [weak self] action, rect in
                 guard let self, self.captureID == captureID else { return }
                 self.handle(action, rect: rect)
             }
@@ -350,6 +364,10 @@ public final class CaptureCoordinator {
         screenImage = nil
         display = nil
         previousPID = nil
+        // Discard the previous view and its image. Only the panel is reused.
+        DispatchQueue.main.async { [weak self] in
+            self?.prepareOverlayWindow()
+        }
     }
 
     private func fail(_ error: Error) {

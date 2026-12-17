@@ -1,26 +1,8 @@
 // etch_overlay.m — 全屏交互式选区覆盖层（8 方向拖柄、方向键微调、长截图高度扩展）
-//
-// 内存安全：所有由 Swift 传入的 RGBA 像素在进入覆盖层时即拷贝为独立的 `CFDataRef` 副本，
-// 彻底杜绝 `CGDataProviderCreateWithData` 借用临时指针引发的悬垂指针风险。
 
+#import "include/EtchNativeSupport.h"
 #import <AppKit/AppKit.h>
-#import <CoreGraphics/CoreGraphics.h>
-#import <Foundation/Foundation.h>
-
-#include <math.h>
-#include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
-
-typedef void (*EtchOverlayActionCallback)(int32_t action, double x, double y,
-                                          double width, double height,
-                                          void *context);
-
-enum {
-  ETCH_OVERLAY_CANCEL = 0,
-  ETCH_OVERLAY_CONFIRM = 1,
-  ETCH_OVERLAY_SCROLL = 2,
-};
+#import <QuartzCore/QuartzCore.h>
 
 typedef enum {
   EtchSelectionGestureNone,
@@ -67,71 +49,6 @@ static char *overlay_copy_error(NSString *message) {
   return utf8 == NULL ? NULL : strdup(utf8);
 }
 
-static CGColorSpaceRef overlay_rgb_space(void) {
-  static CGColorSpaceRef space = NULL;
-  static dispatch_once_t once;
-  dispatch_once(&once, ^{
-    space = CGColorSpaceCreateDeviceRGB();
-  });
-  return space;
-}
-
-static BOOL overlay_checked_rgba_length(uint32_t width, uint32_t height,
-                                        size_t *out_bytes) {
-  if (width == 0 || height == 0) {
-    return NO;
-  }
-  size_t w = (size_t)width;
-  size_t h = (size_t)height;
-  if (w > SIZE_MAX / 4 || h > SIZE_MAX / (w * 4)) {
-    return NO;
-  }
-  if (out_bytes != NULL) {
-    *out_bytes = w * h * 4;
-  }
-  return YES;
-}
-
-/// Copies caller-supplied RGBA bytes into an owned CFData-backed CGImage so the
-/// overlay never holds a dangling pointer into transient Swift Data storage.
-static CGImageRef overlay_create_cgimage(const uint8_t *rgba, size_t length,
-                                         uint32_t width, uint32_t height,
-                                         CGDataProviderRef *provider_out)
-    CF_RETURNS_RETAINED;
-
-static CGImageRef overlay_create_cgimage(const uint8_t *rgba, size_t length,
-                                         uint32_t width, uint32_t height,
-                                         CGDataProviderRef *provider_out) {
-  size_t required = 0;
-  if (rgba == NULL || !overlay_checked_rgba_length(width, height, &required) ||
-      length < required || required > (size_t)LONG_MAX) {
-    return NULL;
-  }
-  CFDataRef owned = CFDataCreate(kCFAllocatorDefault, rgba, (CFIndex)required);
-  if (owned == NULL) {
-    return NULL;
-  }
-  CGDataProviderRef provider = CGDataProviderCreateWithCFData(owned);
-  CFRelease(owned);
-  if (provider == NULL) {
-    return NULL;
-  }
-  CGImageRef image = CGImageCreate(
-      width, height, 8, 32, (size_t)width * 4, overlay_rgb_space(),
-      kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big, provider, NULL,
-      false, kCGRenderingIntentDefault);
-  if (image == NULL) {
-    CGDataProviderRelease(provider);
-    return NULL;
-  }
-  if (provider_out != NULL) {
-    *provider_out = provider;
-  } else {
-    CGDataProviderRelease(provider);
-  }
-  return image;
-}
-
 static NSRect normalized_rect(NSPoint start, NSPoint end) {
   return NSMakeRect(fmin(start.x, end.x), fmin(start.y, end.y),
                     fabs(end.x - start.x), fabs(end.y - start.y));
@@ -153,9 +70,49 @@ static NSPoint clamped_point(NSPoint point, NSRect bounds) {
 
 @end
 
+// These views have their own backing layers. Moving them leaves the
+// frozen screenshot intact and never steals an event from the overlay.
+@interface EtchSelectionPiece : NSView
+@end
+
+@implementation EtchSelectionPiece
+- (BOOL)isFlipped { return YES; }
+- (NSView *)hitTest:(__unused NSPoint)point { return nil; }
+@end
+
+@interface EtchSizeBadge : EtchSelectionPiece
+@property(nonatomic, copy) NSString *dimensions;
+@property(nonatomic, copy) NSDictionary *attributes;
+@end
+
+@implementation EtchSizeBadge
+- (instancetype)initWithFrame:(NSRect)frame {
+  self = [super initWithFrame:frame];
+  if (self) {
+    _attributes = @{
+      NSFontAttributeName : [NSFont monospacedDigitSystemFontOfSize:11
+                                                            weight:NSFontWeightSemibold],
+      NSForegroundColorAttributeName : NSColor.whiteColor,
+    };
+  }
+  return self;
+}
+
+- (void)drawRect:(NSRect)dirtyRect {
+  [[NSColor colorWithWhite:0.04 alpha:0.84] setFill];
+  [[NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:6 yRadius:6] fill];
+  [self.dimensions drawAtPoint:NSMakePoint(8, 5) withAttributes:self.attributes];
+}
+@end
+
 @interface EtchCaptureOverlayView : NSView
 @property(nonatomic) CGImageRef image;
-@property(nonatomic) CGDataProviderRef provider;
+@property(nonatomic, strong) EtchSelectionPiece *decoration;
+@property(nonatomic, strong) NSArray<NSView *> *shades;
+@property(nonatomic, strong) NSView *outline;
+@property(nonatomic, strong) NSView *accent;
+@property(nonatomic, strong) NSArray<NSView *> *handles;
+@property(nonatomic, strong) EtchSizeBadge *badge;
 @property(nonatomic) NSRect selection;
 @property(nonatomic) EtchSelectionGesture gesture;
 @property(nonatomic) NSPoint gestureStart;
@@ -194,9 +151,6 @@ static NSPoint clamped_point(NSPoint point, NSRect bounds) {
 - (void)dealloc {
   if (_image != NULL) {
     CGImageRelease(_image);
-  }
-  if (_provider != NULL) {
-    CGDataProviderRelease(_provider);
   }
 }
 
@@ -331,7 +285,6 @@ static NSPoint clamped_point(NSPoint point, NSRect bounds) {
 
 - (instancetype)initWithFrame:(NSRect)frame
                         image:(CGImageRef)image
-                     provider:(CGDataProviderRef)provider
                      callback:(EtchOverlayActionCallback)callback
                       context:(void *)context
                  scrollIntent:(BOOL)scrollIntent {
@@ -340,7 +293,6 @@ static NSPoint clamped_point(NSPoint point, NSRect bounds) {
     return nil;
   }
   _image = image == NULL ? NULL : CGImageRetain(image);
-  _provider = provider == NULL ? NULL : CGDataProviderRetain(provider);
   _callback = callback;
   _callbackContext = context;
   _scrollIntent = scrollIntent;
@@ -348,40 +300,63 @@ static NSPoint clamped_point(NSPoint point, NSRect bounds) {
   _selection = NSZeroRect;
   self.wantsLayer = YES;
   self.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+  [self buildDecoration];
   [self buildChrome];
   return self;
 }
 
-- (BOOL)setImageData:(const uint8_t *)rgba
-              length:(size_t)length
-               width:(uint32_t)width
-              height:(uint32_t)height
-               error:(char **)error {
-  size_t required = 0;
-  if (rgba == NULL || !overlay_checked_rgba_length(width, height, &required) ||
-      length < required) {
-    if (error != NULL) {
-      *error = overlay_copy_error(@"Invalid overlay image data");
-    }
-    return NO;
-  }
-  CGDataProviderRef provider = NULL;
-  CGImageRef image =
-      overlay_create_cgimage(rgba, length, width, height, &provider);
-  if (provider == NULL || image == NULL) {
-    if (provider != NULL) CGDataProviderRelease(provider);
-    if (image != NULL) CGImageRelease(image);
-    if (error != NULL) {
-      *error = overlay_copy_error(@"Unable to create overlay image");
-    }
-    return NO;
-  }
+- (void)setImage:(CGImageRef)image {
+  if (_image == image) return;
+  CGImageRetain(image);
   if (_image != NULL) CGImageRelease(_image);
-  if (_provider != NULL) CGDataProviderRelease(_provider);
   _image = image;
-  _provider = provider;
+  [self updateDecoration];
   [self setNeedsDisplay:YES];
-  return YES;
+}
+
+- (NSView *)addPiece {
+  NSView *view = [[EtchSelectionPiece alloc] initWithFrame:NSZeroRect];
+  view.wantsLayer = YES;
+  [self.decoration addSubview:view];
+  return view;
+}
+
+- (void)buildDecoration {
+  self.decoration = [[EtchSelectionPiece alloc] initWithFrame:self.bounds];
+  self.decoration.wantsLayer = YES;
+  self.decoration.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+  self.decoration.hidden = YES;
+  [self addSubview:self.decoration];
+  self.shades = @[[self addPiece], [self addPiece], [self addPiece], [self addPiece]];
+  for (NSView *shade in self.shades) {
+    shade.layer.backgroundColor = [NSColor colorWithWhite:0.015 alpha:0.34].CGColor;
+  }
+  self.outline = [self addPiece];
+  self.outline.layer.borderWidth = 1;
+  self.outline.layer.borderColor = [NSColor colorWithWhite:1 alpha:0.92].CGColor;
+  self.accent = [self addPiece];
+  self.accent.layer.borderWidth = 2;
+  self.accent.layer.borderColor = [NSColor colorWithSRGBRed:0.10 green:0.54 blue:1 alpha:1].CGColor;
+
+  NSMutableArray *handles = [NSMutableArray array];
+  for (NSUInteger i = 0; i < sizeof(selection_handles) / sizeof(selection_handles[0]); i++) {
+    EtchSelectionHandle direction = selection_handles[i];
+    BOOL vertical = (direction & (EtchSelectionHandleLeft | EtchSelectionHandleRight)) != 0;
+    BOOL horizontal = (direction & (EtchSelectionHandleTop | EtchSelectionHandleBottom)) != 0;
+    BOOL corner = vertical && horizontal;
+    NSView *handle = [self addPiece];
+    [handle setFrameSize:NSMakeSize(corner ? 9 : (vertical ? 4 : 12),
+                                    corner ? 9 : (vertical ? 12 : 4))];
+    handle.layer.cornerRadius = corner ? 2.5 : 1.8;
+    handle.layer.backgroundColor = NSColor.whiteColor.CGColor;
+    handle.layer.borderWidth = 1;
+    handle.layer.borderColor = [NSColor colorWithSRGBRed:0.12 green:0.48 blue:1 alpha:1].CGColor;
+    [handles addObject:handle];
+  }
+  self.handles = handles;
+  self.badge = [[EtchSizeBadge alloc] initWithFrame:NSZeroRect];
+  self.badge.wantsLayer = YES;
+  [self.decoration addSubview:self.badge];
 }
 
 - (void)setScrollIntent:(BOOL)scrollIntent {
@@ -419,69 +394,48 @@ static NSPoint clamped_point(NSPoint point, NSRect bounds) {
   [self addTrackingArea:self.cursorTrackingArea];
 }
 
-- (void)drawRect:(NSRect)dirtyRect {
-  [super drawRect:dirtyRect];
+// Feed the retained image directly to the backing layer. Repainting it
+// into an additional full-screen bitmap would also force a CPU color conversion.
+- (BOOL)wantsUpdateLayer { return YES; }
+
+- (void)updateLayer {
+  CALayer *layer = self.layer;
+  layer.contentsGravity = kCAGravityResize;
+  layer.magnificationFilter = kCAFilterNearest;
+  layer.contents = (__bridge id)self.image;
+  layer.backgroundColor = self.image == NULL
+      ? [NSColor colorWithWhite:0 alpha:0.08].CGColor : NULL;
+}
+
+- (void)setSelection:(NSRect)selection {
+  if (NSEqualRects(_selection, selection)) return;
+  _selection = selection;
+  [self updateDecoration];
+}
+
+- (void)layout {
+  [super layout];
+  [self updateDecoration];
+}
+
+- (void)updateDecoration {
   NSRect bounds = self.bounds;
-
-  if (self.image != NULL) {
-    NSGraphicsContext *current = NSGraphicsContext.currentContext;
-    CGContextRef context = current.CGContext;
-    CGContextSaveGState(context);
-    CGContextSetBlendMode(context, kCGBlendModeCopy);
-    CGContextTranslateCTM(context, 0, NSHeight(bounds));
-    CGContextScaleCTM(context, 1, -1);
-    CGContextDrawImage(context,
-                       CGRectMake(0, 0, NSWidth(bounds), NSHeight(bounds)),
-                       self.image);
-    CGContextRestoreGState(context);
-  } else {
-    [[NSColor colorWithWhite:0 alpha:0.08] setFill];
-    NSRectFill(bounds);
-  }
-
-  if (NSWidth(self.selection) < 1 || NSHeight(self.selection) < 1) {
-    return;
-  }
-
-  NSBezierPath *mask = [NSBezierPath bezierPathWithRect:bounds];
-  [mask appendBezierPathWithRect:self.selection];
-  mask.windingRule = NSWindingRuleEvenOdd;
-  [[NSColor colorWithWhite:0.015 alpha:0.34] setFill];
-  [mask fill];
-
-  NSBezierPath *outline =
-      [NSBezierPath bezierPathWithRect:NSInsetRect(self.selection, 0.5, 0.5)];
-  outline.lineWidth = 1;
-  [[NSColor colorWithWhite:1 alpha:0.92] setStroke];
-  [outline stroke];
-  NSBezierPath *accent =
-      [NSBezierPath bezierPathWithRect:NSInsetRect(self.selection, 1.5, 1.5)];
-  accent.lineWidth = 2;
-  [[NSColor colorWithSRGBRed:0.10 green:0.54 blue:1 alpha:1] setStroke];
-  [accent stroke];
-
-  const CGFloat handleLength = 12;
-  const CGFloat handleThickness = 4;
-  [NSColor.whiteColor setFill];
-  for (NSUInteger index = 0;
-       index < sizeof(selection_handles) / sizeof(selection_handles[0]); index++) {
-    EtchSelectionHandle direction = selection_handles[index];
-    NSPoint point = selection_handle_center(self.selection, direction);
-    BOOL vertical = (direction & (EtchSelectionHandleLeft | EtchSelectionHandleRight)) != 0;
-    BOOL horizontal = (direction & (EtchSelectionHandleTop | EtchSelectionHandleBottom)) != 0;
-    BOOL corner = vertical && horizontal;
-    CGFloat width = corner ? 9 : (vertical ? handleThickness : handleLength);
-    CGFloat height = corner ? 9 : (vertical ? handleLength : handleThickness);
-    NSRect handle = NSMakeRect(point.x - width / 2, point.y - height / 2,
-                               width, height);
-    NSBezierPath *path =
-        [NSBezierPath bezierPathWithRoundedRect:handle
-                                        xRadius:corner ? 2.5 : 1.8
-                                        yRadius:corner ? 2.5 : 1.8];
-    [path fill];
-    [path setLineWidth:1];
-    [[NSColor colorWithSRGBRed:0.12 green:0.48 blue:1 alpha:1] setStroke];
-    [path stroke];
+  NSRect rect = NSIntersectionRect(self.selection, bounds);
+  self.decoration.hidden = NSWidth(rect) < 1 || NSHeight(rect) < 1;
+  if (self.decoration.hidden) return;
+  CGFloat x = NSMinX(rect), y = NSMinY(rect), right = NSMaxX(rect), bottom = NSMaxY(rect);
+  self.shades[0].frame = NSMakeRect(0, 0, NSWidth(bounds), y);
+  self.shades[1].frame = NSMakeRect(0, bottom, NSWidth(bounds), NSHeight(bounds) - bottom);
+  self.shades[2].frame = NSMakeRect(0, y, x, NSHeight(rect));
+  self.shades[3].frame = NSMakeRect(right, y, NSWidth(bounds) - right, NSHeight(rect));
+  self.outline.frame = rect;
+  self.accent.hidden = NSWidth(rect) <= 2 || NSHeight(rect) <= 2;
+  if (!self.accent.hidden) self.accent.frame = NSInsetRect(rect, 1, 1);
+  for (NSUInteger i = 0; i < self.handles.count; i++) {
+    NSPoint center = selection_handle_center(rect, selection_handles[i]);
+    NSView *handle = self.handles[i];
+    [handle setFrameOrigin:NSMakePoint(center.x - NSWidth(handle.frame) / 2,
+                                       center.y - NSHeight(handle.frame) / 2)];
   }
 
   // Match safeCrop's outward rounding. Backing scale alone is inaccurate
@@ -498,21 +452,14 @@ static NSPoint clamped_point(NSPoint point, NSRect bounds) {
   }
   NSString *dimensions = [NSString stringWithFormat:@"%.0f × %.0f %@",
       NSWidth(measuredRect), NSHeight(measuredRect), unit];
-  NSDictionary<NSAttributedStringKey, id> *attributes = @{
-    NSFontAttributeName : [NSFont monospacedDigitSystemFontOfSize:11
-                                                          weight:NSFontWeightSemibold],
-    NSForegroundColorAttributeName : NSColor.whiteColor,
-  };
-  NSSize measured = [dimensions sizeWithAttributes:attributes];
-  NSRect badge = NSMakeRect(
-      fmax(4, fmin(NSMinX(self.selection) + 7, NSWidth(bounds) - measured.width - 20)),
-      NSMinY(self.selection) > 38 ? NSMinY(self.selection) - 29
-                                  : NSMinY(self.selection) + 8,
-      measured.width + 16, 22);
-  [[NSColor colorWithWhite:0.04 alpha:0.84] setFill];
-  [[NSBezierPath bezierPathWithRoundedRect:badge xRadius:6 yRadius:6] fill];
-  [dimensions drawAtPoint:NSMakePoint(NSMinX(badge) + 8, NSMinY(badge) + 5)
-           withAttributes:attributes];
+  if (![self.badge.dimensions isEqualToString:dimensions]) {
+    self.badge.dimensions = dimensions;
+    NSSize size = [dimensions sizeWithAttributes:self.badge.attributes];
+    [self.badge setFrameSize:NSMakeSize(size.width + 16, 22)];
+    self.badge.needsDisplay = YES;
+  }
+  CGFloat badgeX = fmax(4, fmin(x + 7, NSWidth(bounds) - NSWidth(self.badge.frame) - 4));
+  [self.badge setFrameOrigin:NSMakePoint(badgeX, y > 38 ? y - 29 : y + 8)];
 }
 
 - (BOOL)hasValidSelection {
@@ -591,7 +538,6 @@ static NSPoint clamped_point(NSPoint point, NSRect bounds) {
   self.selection = NSZeroRect;
   self.actionBar.hidden = YES;
   self.hintBar.hidden = YES;
-  [self setNeedsDisplay:YES];
 }
 
 - (NSRect)resizedRectBy:(NSSize)delta {
@@ -647,7 +593,6 @@ static NSPoint clamped_point(NSPoint point, NSRect bounds) {
       break;
   }
   self.actionBar.hidden = YES;
-  [self setNeedsDisplay:YES];
 }
 
 - (void)mouseDragged:(NSEvent *)event {
@@ -668,7 +613,6 @@ static NSPoint clamped_point(NSPoint point, NSRect bounds) {
     [self setScrollIntent:self.scrollIntent];
     self.hintBar.hidden = NO;
     self.hintLabel.hidden = NO;
-    [self setNeedsDisplay:YES];
     return;
   }
   if (gesture == EtchSelectionGestureMove && !self.dragged) {
@@ -679,7 +623,6 @@ static NSPoint clamped_point(NSPoint point, NSRect bounds) {
   self.hintLabel.hidden = YES;
   self.hintBar.hidden = YES;
   [self layoutActionBar];
-  [self setNeedsDisplay:YES];
 }
 
 - (void)layoutActionBar {
@@ -730,7 +673,6 @@ static NSPoint clamped_point(NSPoint point, NSRect bounds) {
     self.scrollButton.enabled = NO;
     self.cancelButton.enabled = NO;
     [self layoutSubtreeIfNeeded];
-    [self setNeedsDisplay:YES];
   }
   self.callback(action, NSMinX(self.selection), NSMinY(self.selection),
                 NSWidth(self.selection), NSHeight(self.selection),
@@ -762,7 +704,6 @@ static NSPoint clamped_point(NSPoint point, NSRect bounds) {
     selection.size.height = expandedHeight;
     self.selection = selection;
     [self layoutActionBar];
-    [self setNeedsDisplay:YES];
     return;
   }
   if (expandedHeight > NSHeight(self.selection)) {
@@ -801,7 +742,6 @@ static NSPoint clamped_point(NSPoint point, NSRect bounds) {
     if (!NSEqualSizes(delta, NSZeroSize)) {
       self.selection = [self moveRect:self.selection by:delta];
       [self layoutActionBar];
-      [self setNeedsDisplay:YES];
       return;
     }
   }
@@ -820,22 +760,11 @@ static void ensure_overlay_map(void) {
   });
 }
 
-int32_t etch_overlay_install(void *owner_window, const uint8_t *rgba,
-                             size_t length, uint32_t pixel_width,
-                             uint32_t pixel_height, double logical_width,
-                             double logical_height, BOOL scroll_intent,
-                             EtchOverlayActionCallback callback,
+int32_t etch_overlay_install(void *owner_window, CGImageRef image,
+                             bool scroll_intent, EtchOverlayActionCallback callback,
                              void *context, char **error) {
-  if (error != NULL) {
-    *error = NULL;
-  }
-  size_t required = 0;
-  BOOL has_image =
-      rgba != NULL &&
-      overlay_checked_rgba_length(pixel_width, pixel_height, &required) &&
-      length >= required;
-  if (owner_window == NULL || callback == NULL ||
-      (rgba != NULL && !has_image)) {
+  if (error != NULL) *error = NULL;
+  if (owner_window == NULL || callback == NULL) {
     if (error != NULL) {
       *error = overlay_copy_error(@"Invalid native overlay arguments");
     }
@@ -858,36 +787,16 @@ int32_t etch_overlay_install(void *owner_window, const uint8_t *rgba,
     EtchCaptureOverlayView *old = etch_overlay_views[key];
     [old removeFromSuperview];
 
-    CGDataProviderRef provider = NULL;
-    CGImageRef image = NULL;
-    if (has_image) {
-      image = overlay_create_cgimage(rgba, length, pixel_width, pixel_height,
-                                     &provider);
-      if (provider == NULL || image == NULL) {
-        if (provider != NULL) CGDataProviderRelease(provider);
-        if (image != NULL) CGImageRelease(image);
-        status = -3;
-        if (error != NULL) {
-          *error = overlay_copy_error(@"Unable to create native overlay image");
-        }
-        return;
-      }
-    }
     NSRect frame = content.bounds;
     EtchCaptureOverlayView *view =
         [[EtchCaptureOverlayView alloc] initWithFrame:frame
                                                image:image
-                                            provider:provider
                                             callback:callback
                                              context:context
                                         scrollIntent:scroll_intent];
-    if (image != NULL) CGImageRelease(image);
-    if (provider != NULL) CGDataProviderRelease(provider);
     [content addSubview:view positioned:NSWindowAbove relativeTo:nil];
     etch_overlay_views[key] = view;
     [window makeFirstResponder:view];
-    (void)logical_width;
-    (void)logical_height;
   };
 
   if ([NSThread isMainThread]) {
@@ -898,9 +807,11 @@ int32_t etch_overlay_install(void *owner_window, const uint8_t *rgba,
   return status;
 }
 
-int32_t etch_overlay_set_image(void *owner_window, const uint8_t *rgba,
-                               size_t length, uint32_t pixel_width,
-                               uint32_t pixel_height, char **error) {
+int32_t etch_overlay_set_image(void *owner_window, CGImageRef image, char **error) {
+  if (owner_window == NULL || image == NULL) {
+    if (error != NULL) *error = overlay_copy_error(@"Invalid overlay image");
+    return -1;
+  }
   if (error != NULL) {
     *error = NULL;
   }
@@ -917,13 +828,7 @@ int32_t etch_overlay_set_image(void *owner_window, const uint8_t *rgba,
       }
       return;
     }
-    if (![view setImageData:rgba
-                     length:length
-                      width:pixel_width
-                     height:pixel_height
-                      error:error]) {
-      status = -3;
-    }
+    view.image = image;
   };
   if ([NSThread isMainThread]) {
     update();
@@ -933,7 +838,7 @@ int32_t etch_overlay_set_image(void *owner_window, const uint8_t *rgba,
   return status;
 }
 
-void etch_overlay_set_scroll_intent(void *owner_window, BOOL scroll_intent) {
+void etch_overlay_set_scroll_intent(void *owner_window, bool scroll_intent) {
   void (^update)(void) = ^{
     ensure_overlay_map();
     NSWindow *window = (__bridge NSWindow *)owner_window;
