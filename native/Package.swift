@@ -16,6 +16,7 @@ let package = Package(
         .library(name: "EtchKit", targets: ["EtchKit"]),
     ],
     targets: [
+        .target(name: "EtchText"),
         .systemLibrary(
             name: "CEtchCore",
             path: "Sources/CEtchCore"
@@ -49,7 +50,7 @@ let package = Package(
         ),
         .target(
             name: "EtchKit",
-            dependencies: ["CEtchCore", "CEtchNativeSupport"],
+            dependencies: ["CEtchCore", "CEtchNativeSupport", "EtchText"],
             path: "Sources/EtchKit",
             swiftSettings: [.unsafeFlags(["-warnings-as-errors"])],
             linkerSettings: rustLinkFlags
@@ -63,6 +64,7 @@ let package = Package(
         ),
         .executableTarget(
             name: "EtchOCRHelper",
+            dependencies: ["EtchText"],
             path: "Sources/EtchOCRHelper",
             swiftSettings: [.unsafeFlags(["-warnings-as-errors"])],
             linkerSettings: [
@@ -73,7 +75,7 @@ let package = Package(
         ),
         .testTarget(
             name: "EtchKitTests",
-            dependencies: ["EtchKit"],
+            dependencies: ["EtchKit", "EtchText"],
             path: "Tests/EtchKitTests",
             swiftSettings: [.unsafeFlags(["-warnings-as-errors"])],
             linkerSettings: rustLinkFlags

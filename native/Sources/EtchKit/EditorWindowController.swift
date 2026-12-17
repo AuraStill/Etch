@@ -10,9 +10,11 @@ public final class EditorWindowController: NSWindowController, NSWindowDelegate 
     private let toolbar: EditorToolbar
     var stylePopover: NSPopover? { toolbar.stylePopover }
     private var feedbackContainer: NSView?
+    private weak var selectionNotice: NSView?
     private var ocrController: OCRResultController?
     var ocrPanel: NSPanel? { ocrController?.window as? NSPanel }
     private let recognizeTextInImage: @Sendable (EtchImage) throws -> String?
+    private let usesImageText: Bool
     private let copyRecognizedText: (String) throws -> Void
     private var outputJob: (id: UUID, task: Task<EditorOutput, Error>)?
     private var isFinishing = false
@@ -23,7 +25,7 @@ public final class EditorWindowController: NSWindowController, NSWindowDelegate 
         capture: EditorCapture,
         settings: SettingsStore,
         history: HistoryStore,
-        recognizeText: @escaping @Sendable (EtchImage) throws -> String? = { try OCREngine.recognize($0) },
+        recognizeText: (@Sendable (EtchImage) throws -> String?)? = nil,
         copyRecognizedText: @escaping (String) throws -> Void = { text in
             let board = NSPasteboard.general
             board.clearContents()
@@ -35,7 +37,12 @@ public final class EditorWindowController: NSWindowController, NSWindowDelegate 
         self.capture = capture
         self.settings = settings
         self.history = history
-        recognizeTextInImage = recognizeText
+        usesImageText = settings.settings.ocrEnabled && recognizeText == nil
+        if let recognizeText {
+            recognizeTextInImage = recognizeText
+        } else {
+            recognizeTextInImage = { try OCREngine.recognize($0) }
+        }
         self.copyRecognizedText = copyRecognizedText
         let document = try RustDocument(
             width: capture.document.imageW,
@@ -63,7 +70,6 @@ public final class EditorWindowController: NSWindowController, NSWindowDelegate 
         )
         window.acceptsMouseMovedEvents = true
         window.title = "Etch · 截图标注"
-        window.subtitle = "\(capture.image.width) × \(capture.image.height) px"
         window.isReleasedWhenClosed = false
         window.minSize = NSSize(width: 480, height: 400)
         window.titlebarAppearsTransparent = true
@@ -83,10 +89,7 @@ public final class EditorWindowController: NSWindowController, NSWindowDelegate 
     public func show() {
         focus()
         window?.makeFirstResponder(canvas)
-    }
-
-    func showCompletionFeedback(_ message: String) {
-        showFeedback(message, error: false, duration: 2.8)
+        if usesImageText { canvas.imageText.start(capture.image) }
     }
 
     func focus() {
@@ -139,12 +142,38 @@ public final class EditorWindowController: NSWindowController, NSWindowDelegate 
         toolbar.onOutput = { [weak self] in self?.startOutput($0) }
         toolbar.onSave = { [weak self] in self?.saveImage() }
         toolbar.onDiscard = { [weak self] in self?.discard() }
-        canvas.onError = { [weak self] error in
-            self?.showFeedback(error.localizedDescription, error: true)
+        canvas.onError = { [weak self] _ in
+            self?.showFeedback("无法完成标注，请检查位置和内容。", error: true)
         }
         canvas.onCopy = { [weak self] in self?.copyImage() }
+        canvas.imageText.onWaitingForText = { [weak self] waiting in
+            self?.updateSelectionNotice(waiting: waiting)
+        }
+        canvas.onCopyText = { [weak self] text in
+            guard let self, !self.isFinishing, self.window?.isKeyWindow == true else { return }
+            do { try self.copyRecognizedText(text) }
+            catch { self.showFeedback("无法复制文字，请重试。", error: true) }
+        }
         canvas.onSave = { [weak self] in self?.saveImage() }
         canvas.onDiscard = { [weak self] in self?.discard() }
+    }
+
+    // Stay quiet during background recognition. Show a hint only when a
+    // completed selection gesture has been waiting for a perceptible delay.
+    private func updateSelectionNotice(waiting: Bool) {
+        guard waiting else {
+            if let selectionNotice, feedbackContainer === selectionNotice {
+                selectionNotice.removeFromSuperview()
+                feedbackContainer = nil
+            }
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+            guard let self, self.canvas.imageText.pendingSelection, self.outputJob == nil,
+                  !self.isFinishing, self.feedbackContainer == nil else { return }
+            self.showFeedback(EditorOutputAction.recognizeText.progressMessage, error: false, duration: nil)
+            self.selectionNotice = self.feedbackContainer
+        }
     }
 
     public func windowDidResize(_ notification: Notification) {
@@ -163,20 +192,35 @@ public final class EditorWindowController: NSWindowController, NSWindowDelegate 
         do {
             document = try canvas.outputDocument()
         } catch {
-            showFeedback(error.localizedDescription, error: true)
+            showFeedback("请检查标注位置和内容后重试。", error: true)
             return
         }
         if case .copy = action { PerformanceProbe.mark("clipboard_begin") }
-        if case .recognizeText = action { ocrPanel?.close() }
-        showFeedback(action.progressMessage, error: false, duration: nil)
+        if case .recognizeText = action {
+            ocrPanel?.close()
+            if document.items.isEmpty, canvas.imageText.ready {
+                showText(canvas.imageText.allText)
+                return
+            }
+        }
         toolbar.setBusy(true)
 
         let id = UUID()
         let image = capture.image
         let directory = history.directory
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+            guard let self, self.outputJob?.id == id, !self.isFinishing else { return }
+            self.showFeedback(action.progressMessage, error: false, duration: nil)
+        }
         let recognize = recognizeTextInImage
+        let pendingText = document.items.isEmpty ? canvas.imageText.recognition : nil
         let task = Task.detached(priority: .userInitiated) {
-            try EditorOutput.prepare(
+            if case .recognizeText = action, let pendingText {
+                let lines = try await pendingText.value
+                try Task.checkCancellation()
+                return EditorOutput.text(lines.isEmpty ? nil : lines.map(\.text).joined(separator: "\n"))
+            }
+            return try EditorOutput.prepare(
                 action, source: image, document: document,
                 historyDirectory: directory, recognizeText: recognize
             )
@@ -198,7 +242,7 @@ public final class EditorWindowController: NSWindowController, NSWindowDelegate 
             do {
                 try self.deliverOutput(result.get(), snapshot: document)
             } catch {
-                self.showFeedback(error.localizedDescription, error: true)
+                self.showFeedback(action.failureMessage, error: true)
             }
         }
     }
@@ -206,16 +250,11 @@ public final class EditorWindowController: NSWindowController, NSWindowDelegate 
     private func deliverOutput(_ output: EditorOutput, snapshot: AnnotationDocument) throws {
         switch output {
         case .text(let text):
-            guard let text else {
-                showFeedback("这张截图中未识别到文字。", error: false)
+            guard canvas.matchesExport(snapshot) else {
+                showFeedback("图片已更改，请重新识别。", error: false)
                 return
             }
-            feedbackContainer?.removeFromSuperview()
-            feedbackContainer = nil
-            let controller = OCRResultController(text: text, copy: copyRecognizedText)
-            controller.onClose = { [weak self] in self?.ocrController = nil }
-            ocrController = controller
-            controller.show()
+            showText(text)
         case .image(let delivery, let archive):
             let message: String
             do {
@@ -228,9 +267,22 @@ public final class EditorWindowController: NSWindowController, NSWindowDelegate 
                 try history.addPrepared(archive.get())
                 finish(after: message, snapshot: snapshot)
             } catch {
-                showFeedback("\(message) · 历史记录保存失败：\(error.localizedDescription)", error: true)
+                showFeedback("\(message)，但未能保存到历史记录。", error: true)
             }
         }
+    }
+
+    private func showText(_ text: String?) {
+        guard let text else {
+            showFeedback("未识别到文字", error: false)
+            return
+        }
+        feedbackContainer?.removeFromSuperview()
+        feedbackContainer = nil
+        let controller = OCRResultController(text: text, copy: copyRecognizedText)
+        controller.onClose = { [weak self] in self?.ocrController = nil }
+        ocrController = controller
+        controller.show()
     }
 
     private func deliverImage(_ delivery: EditorOutput.Delivery) throws -> String {
@@ -244,7 +296,7 @@ public final class EditorWindowController: NSWindowController, NSWindowDelegate 
             let url = try png.commit()
             return "已保存到 \(url.lastPathComponent)"
         case .pin(let image):
-            let pin = PinWindowController(image: image)
+            let pin = PinWindowController(image: image, selectText: settings.settings.ocrEnabled)
             PinWindowController.retain(pin)
             pin.show()
             return "已钉在屏幕"
@@ -303,6 +355,7 @@ public final class EditorWindowController: NSWindowController, NSWindowDelegate 
         isFinishing = true
         outputJob?.task.cancel()
         outputJob = nil
+        canvas.imageText.stop()
         toolbar.close()
         ocrPanel?.close()
         canvas.removeFromSuperview()

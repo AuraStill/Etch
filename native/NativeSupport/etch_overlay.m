@@ -686,7 +686,7 @@ static NSPoint clamped_point(NSPoint point, NSRect bounds) {
   if (self.scrollIntent) {
     CGFloat expandedHeight = [self expandedScrollSelectionHeight];
     self.scrollButton.hidden = expandedHeight <= NSHeight(self.selection);
-    self.scrollButton.title = [NSString stringWithFormat:@"扩展到 %.0f 点", expandedHeight];
+    self.scrollButton.title = @"扩展选区";
   }
   self.hintLabel.stringValue = self.scrollIntent
       ? @"方向键微调    ↩  开始长截图    Esc  退出"

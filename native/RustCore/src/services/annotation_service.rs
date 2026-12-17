@@ -24,7 +24,12 @@ impl AnnotationService {
         let before = (self.undo.limit > 0).then(|| self.document.clone());
         let result = mutate(&mut self.document)?;
         if let Some(snapshot) = before {
-            self.undo.checkpoint_owned(snapshot);
+            // Compare full snapshots only when the revision counter saturates.
+            if snapshot.revision != self.document.revision
+                || (snapshot.revision == u64::MAX && snapshot != self.document)
+            {
+                self.undo.checkpoint_owned(snapshot);
+            }
         }
         Ok(result)
     }
@@ -59,11 +64,7 @@ impl AnnotationService {
     }
 
     pub fn resequence_steps(&mut self, selected_id: Uuid) -> Result<(), AppError> {
-        let previous = self.document.clone();
-        if self.document.resequence_steps(selected_id)? {
-            self.undo.checkpoint_owned(previous);
-        }
-        Ok(())
+        self.edit(|document| document.resequence_steps(selected_id).map(|_| ()))
     }
 
     pub fn undo(&mut self) -> bool {
@@ -109,6 +110,21 @@ mod tests {
                 assert!(service.update(Annotation::Text(text.clone())).is_err());
             }
         }
+    }
+
+    #[test]
+    fn applying_the_current_style_or_layer_does_not_destroy_redo() {
+        let mut service = AnnotationService::new(AnnotationDocument::new(100, 100));
+        let item = text_annotation();
+        let id = service.add(item.clone()).unwrap();
+        let initial = service.document.clone();
+        service.set_z(id, 8).unwrap();
+        assert!(service.undo());
+        service.update(item).unwrap();
+        service.set_z(id, initial.items[0].common().z).unwrap();
+        assert_eq!(service.document, initial);
+        assert!(service.redo());
+        assert_eq!(service.document.items[0].common().z, 8);
     }
 
     #[test]

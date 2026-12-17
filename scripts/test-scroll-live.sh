@@ -11,7 +11,7 @@ bin="$(swift build --package-path native --show-bin-path)"
 if [[ -f "$bin/libEtchKit.a" ]]; then
   kit=(-I "$bin" -L "$bin" -lEtchKit)
 else
-  kit=(-I "$bin/Modules" "$bin"/EtchKit.build/*.swift.o "$bin"/CEtchNativeSupport.build/*.m.o)
+  kit=(-I "$bin/Modules" "$bin"/EtchKit.build/*.swift.o "$bin"/EtchText.build/*.swift.o "$bin"/CEtchNativeSupport.build/*.m.o)
 fi
 swiftc -parse-as-library -swift-version 5 -warnings-as-errors "${kit[@]}" \
   -I native/NativeSupport/include -I native/Sources/CEtchCore \
@@ -19,4 +19,4 @@ swiftc -parse-as-library -swift-version 5 -warnings-as-errors "${kit[@]}" \
   -framework Carbon -framework AppKit -framework ScreenCaptureKit -framework CoreVideo \
   -framework CoreMedia -framework ImageIO -framework Accelerate -framework Vision \
   scripts/ScrollLiveCheck.swift -o "$bin/ScrollLiveCheck"
-"$bin/ScrollLiveCheck"
+"$bin/ScrollLiveCheck" "$@"

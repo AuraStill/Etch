@@ -3,6 +3,7 @@ import AppKit
 /// Render a full-length overview plus a magnified end section for tall images.
 /// Both use the same bounded preview from the stitcher, never the full output.
 private final class ScrollPreviewView: NSView {
+    var extendingUp = false
     var image: CGImage? { didSet { needsDisplay = true } }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -22,11 +23,13 @@ private final class ScrollPreviewView: NSView {
         let detail = CGRect(x: overview.maxX + 12, y: area.minY,
                             width: area.maxX - overview.maxX - 12, height: area.height)
         let tail = min(h, (w * detail.height / detail.width).rounded(.up))
-        guard let crop = image.cropping(to: CGRect(x: 0, y: h - tail, width: w, height: tail)) else { return }
+        guard let crop = image.cropping(to: CGRect(x: 0, y: extendingUp ? 0 : h - tail, width: w, height: tail)) else { return }
         context.draw(crop, in: detail)
         NSColor.controlAccentColor.setStroke()
-        let highlight = NSBezierPath(rect: CGRect(x: overview.minX, y: overview.minY, width: overview.width,
-                                                  height: max(3, tail * scale)))
+        let strip = max(3, tail * scale)
+        let highlight = NSBezierPath(rect: CGRect(x: overview.minX,
+                                                  y: extendingUp ? overview.maxY - strip : overview.minY,
+                                                  width: overview.width, height: strip))
         highlight.lineWidth = 2
         highlight.stroke()
     }
@@ -37,40 +40,23 @@ final class ScrollHUDView: NSView {
     let auto = EtchActionButton()
     let done = EtchActionButton()
     let cancel = EtchActionButton()
-    private let status = NSTextField(labelWithString: "")
-    private let metrics = NSTextField(labelWithString: "")
-    private let notice = NSTextField(wrappingLabelWithString: "")
+    private let status = NSTextField(wrappingLabelWithString: "")
     private let indicator = NSImageView()
     private let preview = ScrollPreviewView()
-    private let targetName: String
 
-    init(size: CGSize, showsPreview: Bool, targetName: String) {
-        self.targetName = targetName
+    init(size: CGSize, showsPreview: Bool) {
         super.init(frame: CGRect(origin: .zero, size: size))
-        let base = EtchPanelView(frame: bounds)
-        addSubview(base)
+        addSubview(EtchPanelView(frame: bounds))
         let w = size.width, h = size.height
-        indicator.frame = CGRect(x: 14, y: h - 31, width: 16, height: 16)
+        indicator.frame = CGRect(x: 14, y: h - 32, width: 16, height: 16)
         addSubview(indicator)
-        status.frame = CGRect(x: 35, y: h - 34, width: w - 133, height: 21)
-        status.font = .systemFont(ofSize: 13, weight: .semibold)
-        status.lineBreakMode = .byTruncatingTail
-        status.toolTip = targetName
+        status.font = .systemFont(ofSize: 13, weight: .medium)
+        status.maximumNumberOfLines = 2
         addSubview(status)
-        metrics.frame = CGRect(x: w - 102, y: h - 32, width: 90, height: 18)
-        metrics.font = .monospacedDigitSystemFont(ofSize: EtchDesign.caption, weight: .medium)
-        metrics.textColor = .secondaryLabelColor
-        metrics.alignment = .right
-        addSubview(metrics)
         if showsPreview {
-            preview.frame = CGRect(x: 12, y: 102, width: w - 24, height: h - 146)
-            preview.toolTip = "长图全览 · 较长时右侧显示末尾细节"
+            preview.frame = CGRect(x: 12, y: 55, width: w - 24, height: h - 103)
             addSubview(preview)
         }
-        notice.font = .systemFont(ofSize: EtchDesign.caption)
-        notice.maximumNumberOfLines = 3
-        notice.frame = CGRect(x: 12, y: 49, width: w - 24, height: 46)
-        addSubview(notice)
         configure(auto, "自动滚动", "play.fill", .secondary)
         configure(cancel, "取消", "xmark", .destructive)
         configure(done, "完成", "checkmark", .primary)
@@ -96,7 +82,8 @@ final class ScrollHUDView: NSView {
         if button.superview == nil { addSubview(button) }
     }
 
-    func updateImage(_ image: EtchImage) {
+    func updateImage(_ image: EtchImage, extendingUp: Bool) {
+        preview.extendingUp = extendingUp
         if preview.superview != nil { preview.image = image.cgImage }
     }
 
@@ -112,15 +99,11 @@ final class ScrollHUDView: NSView {
             auto.contentTintColor = active ? .systemOrange : .labelColor
             [auto, done, cancel].forEach { $0.isEnabled = !finishing }
         }
-        status.stringValue = targetName == "页面" || finishing || state.warning
-            ? state.status : "\(state.status) · \(targetName)"
-        metrics.stringValue = state.height == 0 ? "" : "\(state.height) px"
-        guard state.notice != notice.stringValue || state.warning != previous.warning else { return }
-        notice.textColor = state.warning ? .labelColor : .secondaryLabelColor
-        notice.stringValue = state.notice
-        notice.toolTip = state.notice
-        let sizing = CGRect(x: 0, y: 0, width: notice.bounds.width, height: 100)
-        let height = min(46, ceil(notice.cell?.cellSize(forBounds: sizing).height ?? 46))
-        notice.frame = CGRect(x: 12, y: 49 + floor((46 - height) / 2), width: notice.bounds.width, height: height)
+        guard state.status != status.stringValue else { return }
+        status.stringValue = state.status
+        let width = bounds.width - 50
+        let area = CGRect(x: 0, y: 0, width: width, height: 40)
+        let height = min(40, ceil(status.cell?.cellSize(forBounds: area).height ?? 20))
+        status.frame = CGRect(x: 36, y: bounds.height - 24 - floor(height / 2), width: width, height: height)
     }
 }

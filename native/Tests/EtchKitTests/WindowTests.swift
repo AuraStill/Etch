@@ -1,4 +1,5 @@
 import AppKit
+import EtchText
 import os
 import XCTest
 @testable import EtchKit
@@ -325,7 +326,7 @@ final class WindowTests: AppKitTestCase {
         sendMouse(.leftMouseUp, to: view, at: CGPoint(x: 160, y: 140))
         let scroll = try XCTUnwrap(allSubviews(of: view).compactMap { $0 as? NSButton }.first { $0.title == "长截图" })
         scroll.performClick(nil)
-        XCTAssertTrue(scroll.title.hasPrefix("扩展到"))
+        XCTAssertEqual(scroll.title, "扩展选区")
         let start = try XCTUnwrap(allSubviews(of: view).compactMap { $0 as? NSButton }.first { $0.title == "开始长截图" })
         start.performClick(nil)
         wait(for: [started], timeout: 1)
@@ -342,7 +343,7 @@ final class WindowTests: AppKitTestCase {
         sendMouse(.leftMouseDown, to: view, at: CGPoint(x: 40, y: 60))
         sendMouse(.leftMouseUp, to: view, at: CGPoint(x: 160, y: 140))
         let expand = try XCTUnwrap(allSubviews(of: view).compactMap { $0 as? NSButton }
-            .first { $0.title == "扩展到 260 点" })
+            .first { $0.title == "扩展选区" })
         expand.performClick(nil)
         XCTAssertTrue(expand.isHiddenOrHasHiddenAncestor)
         sendKey(36, to: view)
@@ -621,6 +622,10 @@ final class WindowTests: AppKitTestCase {
         let expectedRect = NativeImage.appKitRect(fromQuartz: selection)
         XCTAssertTrue(border.frame.contains(expectedRect))
 
+        hud.updateProgress(accepted: 46, fallback: 9)
+        let visibleText = allSubviews(of: panel.contentView).compactMap { ($0 as? NSTextField)?.stringValue }
+        XCTAssertTrue(visibleText.contains("滚动长截图"))
+        XCTAssertFalse(visibleText.contains { $0.contains("帧") || $0.contains("px") || $0.contains("兼容") })
         hud.updateNotice("失去重叠", warning: true)
         hud.setAutoScrolling(true)
         hud.updateNotice("自动滚动已恢复", warning: false)
@@ -707,7 +712,7 @@ final class WindowTests: AppKitTestCase {
         wait(for: [done], timeout: 2)
     }
 
-    func testScrollSessionWarnsWhenStreamStopsUnexpectedly() throws {
+    func testScrollSessionFallsBackSilentlyWhenStreamStopsUnexpectedly() throws {
         let initial = try XCTUnwrap(RustStitcher.makeImage(
             data: Data(repeating: 180, count: 64 * 64 * 4),
             width: 64,
@@ -732,7 +737,7 @@ final class WindowTests: AppKitTestCase {
 
         session.handleStreamStopped(errorCode: -3805, message: "Display disconnected")
         XCTAssertFalse(completed)
-        XCTAssertTrue(notices.contains { $0.1 && $0.0.contains("连续采集已中断") })
+        XCTAssertTrue(notices.isEmpty)
     }
 
     func testStatusMenuExposesActiveScrollControlsDuringScrollCapture() {
@@ -792,6 +797,71 @@ final class WindowTests: AppKitTestCase {
 
         sendKey(53, to: view)
         wait(for: [started, canceled], timeout: 1, enforceOrder: true)
+    }
+
+    func testDragTextCopyAndEscapeDoNotExportOrCloseEditor() throws {
+        let (window, canvas) = try makeStepCanvas()
+        defer { window.close() }
+        let line = RecognizedLine(text: "中文123!", bounds: CGRect(x: 40, y: 30, width: 120, height: 20),
+                                  stops: [40, 60, 80, 100, 120, 140, 160])
+        canvas.imageText.install([line])
+        let layout = ImageLayout(imageWidth: 500, imageHeight: 300, in: canvas.bounds)
+        let start = layout.point(CGPoint(x: 80, y: 40))
+        let end = layout.point(CGPoint(x: 140, y: 40))
+        var texts = [String]()
+        var copies = 0
+        var closes = 0
+        canvas.onCopyText = { texts.append($0) }
+        canvas.onCopy = { copies += 1 }
+        canvas.onDiscard = { closes += 1 }
+        sendMouse(.leftMouseDown, to: canvas, at: start)
+        sendMouse(.leftMouseDragged, to: canvas, at: end)
+        sendMouse(.leftMouseUp, to: canvas, at: end)
+        XCTAssertTrue(texts.isEmpty)
+        sendKey(8, to: canvas, modifiers: .command, characters: "c")
+        XCTAssertEqual(texts, ["123"])
+        XCTAssertEqual(copies, 0)
+        sendKey(53, to: canvas)
+        XCTAssertEqual(closes, 0)
+        canvas.copy(nil)
+        XCTAssertEqual(copies, 1)
+        canvas.selectAll(nil)
+        canvas.copy(nil)
+        XCTAssertEqual(texts, ["123", "中文123!"])
+        XCTAssertTrue(canvas.document.items.isEmpty)
+        canvas.updateTool(.mosaic)
+        sendMouse(.leftMouseDown, to: canvas, at: start)
+        sendMouse(.leftMouseDragged, to: canvas, at: end.applying(.init(translationX: 0, y: 24)))
+        sendMouse(.leftMouseUp, to: canvas, at: end.applying(.init(translationX: 0, y: 24)))
+        XCTAssertEqual(canvas.document.items.first?.kind, .mosaic)
+        canvas.updateTool(.select)
+        canvas.selectAll(nil)
+        XCTAssertNil(canvas.imageText.selectedText)
+        canvas.undo()
+        canvas.selectAll(nil)
+        XCTAssertEqual(canvas.imageText.selectedText, "中文123!")
+    }
+
+    func testPinTextDragDoesNotMoveWindowAndEscapeClearsSelection() throws {
+        let controller = makePinWindow()
+        controller.show()
+        defer { controller.close() }
+        let window = try XCTUnwrap(controller.window)
+        let canvas = try XCTUnwrap(window.contentView as? PinCanvasView)
+        let bounds = window.frame
+        let layout = ImageLayout(imageWidth: 32, imageHeight: 24, in: canvas.bounds, inset: 0)
+        canvas.imageText.install([RecognizedLine(text: "123", bounds: CGRect(x: 1, y: 3, width: 30, height: 12),
+                                                stops: [1, 11, 21, 31])])
+        let start = layout.point(CGPoint(x: 1, y: 9))
+        let end = layout.point(CGPoint(x: 21, y: 9))
+        sendMouse(.leftMouseDown, to: canvas, at: start)
+        sendMouse(.leftMouseDragged, to: canvas, at: end)
+        sendMouse(.leftMouseUp, to: canvas, at: end)
+        XCTAssertEqual(canvas.imageText.selectedText, "12")
+        XCTAssertEqual(window.frame, bounds)
+        sendKey(53, to: canvas)
+        XCTAssertNil(canvas.imageText.selectedText)
+        XCTAssertTrue(window.isVisible)
     }
 
     private func makePinWindow() -> PinWindowController {

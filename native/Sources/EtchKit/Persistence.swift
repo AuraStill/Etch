@@ -38,7 +38,14 @@ public final class SettingsStore {
 
     public init(path: URL) {
         self.path = path
-        let original = Self.readSettings(at: path)
+        let original: Settings?
+        do {
+            original = try Self.readSettings(at: path)
+        } catch {
+            // An unreadable file or a failed backup must survive startup.
+            settings = Settings()
+            return
+        }
         var value = original ?? Settings()
         let current = Settings()
         if value.hotkeyRevision < current.hotkeyRevision {
@@ -62,14 +69,18 @@ public final class SettingsStore {
         if original != value { _ = try? save(value) }
     }
 
-    private static func readSettings(at path: URL) -> Settings? {
-        guard let data = try? Data(contentsOf: path) else { return nil }
+    private static func readSettings(at path: URL) throws -> Settings? {
+        let data: Data
+        do {
+            data = try Data(contentsOf: path)
+        } catch CocoaError.fileReadNoSuchFile {
+            return nil
+        }
         if let decoded = try? JSONDecoder().decode(Settings.self, from: data) {
             return decoded
         }
         let backup = path.appendingPathExtension("broken")
-        try? FileManager.default.removeItem(at: backup)
-        try? FileManager.default.moveItem(at: path, to: backup)
+        try data.write(to: backup, options: .atomic)
         return nil
     }
 
@@ -240,11 +251,13 @@ public final class HistoryStore {
     }
 
     nonisolated static func loadImage(_ entry: HistoryEntry) throws -> EtchImage {
-        guard let source = CGImageSourceCreateWithURL(
+        guard isRegularFile(entry.imagePath),
+              let source = CGImageSourceCreateWithURL(
                 URL(fileURLWithPath: entry.imagePath) as CFURL,
                 nil
               ),
               let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
+              image.width == Int(entry.width), image.height == Int(entry.height),
               let data = NativeImage.pixelData(from: image),
               let result = RustStitcher.makeImage(
                 data: data,

@@ -320,6 +320,12 @@ final class P2WorkflowTests: AppKitTestCase {
         copyButton.performClick(nil)
         XCTAssertEqual(clipboard, "识别结果")
         XCTAssertEqual(copyButton.title, "已复制")
+        let editor = try XCTUnwrap(subviews(panel.contentView).compactMap { $0 as? NSTextView }.first)
+        XCTAssertTrue(editor.isEditable)
+        editor.string = "修正 123。"
+        editor.setSelectedRange(NSRange(location: 3, length: 3))
+        copyButton.performClick(nil)
+        XCTAssertEqual(clipboard, "123")
     }
 
     func testOCRDuplicateActionAndCancelDoNotProduceAResult() throws {

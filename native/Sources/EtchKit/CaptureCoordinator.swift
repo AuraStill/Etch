@@ -23,6 +23,16 @@ public final class CaptureCoordinator {
     struct DisplayGeometry: Sendable {
         let appKitFrame: CGRect
         let quartzFrame: CGRect
+
+        /// Project the actual clipped raster edges, including partial points.
+        /// Computing each edge independently keeps the far edge on the display.
+        func selection(_ pixels: CGRect, in raster: CGSize) -> CGRect {
+            let x = { (p: CGFloat) in self.quartzFrame.minX + p / raster.width * self.quartzFrame.width }
+            let y = { (p: CGFloat) in self.quartzFrame.minY + p / raster.height * self.quartzFrame.height }
+            return CGRect(x: x(pixels.minX), y: y(pixels.minY),
+                          width: x(pixels.maxX) - x(pixels.minX),
+                          height: y(pixels.maxY) - y(pixels.minY))
+        }
     }
 
     public var onWillCapture: (() -> Void)?
@@ -31,7 +41,7 @@ public final class CaptureCoordinator {
     public var onScrollSessionFinishing: (() -> Void)?
     public var onScrollProgress: ((Int, Int) -> Void)?
     public var onScrollActivity: (() -> Void)?
-    public var onScrollPreview: ((EtchImage, UInt32) -> Void)?
+    public var onScrollPreview: ((EtchImage, Bool) -> Void)?
     public var onAutoScrollChanged: ((Bool) -> Void)?
     public var onScrollNotice: ((String, Bool) -> Void)?
     public var onError: ((Error) -> Void)?
@@ -237,16 +247,8 @@ public final class CaptureCoordinator {
         }
         let pixels = pixelSelection(rect, image: image, display: display)
         do {
-            let initial = try NativeImage.safeCrop(image, rect: pixels)
-            let screenFrame = display.quartzFrame
-            let screenScaleX = screenFrame.width / CGFloat(image.width)
-            let screenScaleY = screenFrame.height / CGFloat(image.height)
-            let quartzRect = CGRect(
-                x: screenFrame.minX + max(0, floor(pixels.x)) * screenScaleX,
-                y: screenFrame.minY + max(0, floor(pixels.y)) * screenScaleY,
-                width: CGFloat(initial.width) * screenScaleX,
-                height: CGFloat(initial.height) * screenScaleY
-            )
+            let (initial, crop) = try NativeImage.cropWithBounds(image, rect: pixels)
+            let quartzRect = display.selection(crop, in: image.pixelSize)
             let targetPoint = CGPoint(
                 x: quartzRect.midX,
                 y: quartzRect.midY
@@ -269,8 +271,8 @@ public final class CaptureCoordinator {
                 self?.onScrollProgress?(accepted, fallbackFrames)
             } activity: { [weak self] in
                 self?.onScrollActivity?()
-            } preview: { [weak self] image, outputHeight in
-                self?.onScrollPreview?(image, outputHeight)
+            } preview: { [weak self] image, extendingUp in
+                self?.onScrollPreview?(image, extendingUp)
             } autoScrollChanged: { [weak self] isAutoScrolling in
                 self?.onAutoScrollChanged?(isAutoScrolling)
             } notice: { [weak self] message, warning in

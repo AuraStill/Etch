@@ -384,6 +384,12 @@ public enum NativeImage {
     }
 
     public static func safeCrop(_ image: EtchImage, rect: CaptureRect) throws -> EtchImage {
+        try cropWithBounds(image, rect: rect).image
+    }
+
+    static func cropWithBounds(
+        _ image: EtchImage, rect: CaptureRect
+    ) throws -> (image: EtchImage, pixels: CGRect) {
         guard rect.isValid else {
             throw NativeCaptureError.failed("截图区域太小")
         }
@@ -403,7 +409,7 @@ public enum NativeImage {
         else {
             throw NativeCaptureError.failed("无法裁切截图")
         }
-        return result
+        return (result, crop)
     }
 
     public static func preflightPermission() -> Bool {

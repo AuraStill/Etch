@@ -72,7 +72,7 @@ final class AppMenus: NSObject, NSMenuDelegate {
             menu.addItem(item("打开 Etch", .home, "macwindow"))
             menu.addItem(.separator())
             menu.addItem(item("截图", .normal, "viewfinder"))
-            menu.addItem(item("滚动长截图", .scroll, "arrow.down.to.line"))
+            menu.addItem(item("滚动长截图", .scroll, "arrow.up.arrow.down"))
             menu.addItem(item("延迟 3 秒截图", .delayed, "timer"))
             menu.addItem(.separator())
             menu.addItem(item("设置…", .settings, "gearshape"))

@@ -283,8 +283,10 @@ impl AnnotationDocument {
             _ => {}
         }
         annotation.common_mut().z = existing.common().z;
-        *existing = annotation;
-        self.bump();
+        if *existing != annotation {
+            *existing = annotation;
+            self.bump();
+        }
         Ok(())
     }
 
@@ -303,8 +305,10 @@ impl AnnotationDocument {
         let Some(item) = self.items.iter_mut().find(|item| item.id() == id) else {
             return Err(AppError::InvalidArg("标注不存在".to_owned()));
         };
-        item.common_mut().z = z;
-        self.bump();
+        if item.common().z != z {
+            item.common_mut().z = z;
+            self.bump();
+        }
         Ok(())
     }
 

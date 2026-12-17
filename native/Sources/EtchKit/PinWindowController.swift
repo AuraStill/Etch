@@ -49,10 +49,12 @@ final class PinCanvasView: NSView {
     private let viewport: ImageViewportState
     private lazy var renderer = ImageTileRenderer(image: image.cgImage)
     private var layout = ImageLayout(imageWidth: 1, imageHeight: 1, in: .zero)
+    let imageText = ImageTextSelection()
     private var windowDrag: FloatingWindowDragState?
     private weak var zoomLabel: NSTextField?
 
     override var isFlipped: Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
     override var acceptsFirstResponder: Bool { true }
 
     init(image: EtchImage) {
@@ -65,6 +67,8 @@ final class PinCanvasView: NSView {
             inset: 0
         )
         super.init(frame: .zero)
+        imageText.onChange = { [weak self] in self?.needsDisplay = true }
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.inVisibleRect, .activeAlways, .mouseMoved, .cursorUpdate], owner: self))
         wantsLayer = true
         layer?.cornerRadius = 12
         layer?.masksToBounds = true
@@ -175,6 +179,7 @@ final class PinCanvasView: NSView {
         layout = viewport.layout(in: bounds)
         renderer.draw(in: layout.rect, dirtyRect: bounds.intersection(dirtyRect),
                       backingScale: window?.backingScaleFactor ?? 1)
+        imageText.draw(in: layout, dirty: dirtyRect)
         NSColor.separatorColor.setStroke()
         let border = NSBezierPath(
             roundedRect: layout.rect,
@@ -201,13 +206,27 @@ final class PinCanvasView: NSView {
         addCursorRect(bounds, cursor: .openHand)
     }
 
+    private func imagePoint(_ event: NSEvent) -> CGPoint {
+        viewport.layout(in: bounds).imagePoint(convert(event.locationInWindow, from: nil))
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        (imageText.contains(imagePoint(event)) ? NSCursor.iBeam : NSCursor.openHand).set()
+    }
+
+    override func cursorUpdate(with event: NSEvent) { mouseMoved(with: event) }
+
     override func mouseDown(with event: NSEvent) {
+        window?.makeKey()
+        window?.makeFirstResponder(self)
+        imageText.clear()
+        if !event.modifierFlags.contains(.option), imageText.ready,
+           imageText.begin(at: imagePoint(event), clicks: event.clickCount) { return }
         if event.clickCount == 2 {
             zoomToFit()
             return
         }
         guard let window else { return }
-        window.makeKey()
         beginWindowDrag(at: window.convertPoint(
             toScreen: event.locationInWindow
         ))
@@ -215,6 +234,7 @@ final class PinCanvasView: NSView {
     }
 
     override func mouseDragged(with event: NSEvent) {
+        if imageText.drag(to: imagePoint(event)) { return }
         guard let window else { return }
         updateWindowDrag(to: window.convertPoint(
             toScreen: event.locationInWindow
@@ -222,6 +242,7 @@ final class PinCanvasView: NSView {
     }
 
     override func mouseUp(with event: NSEvent) {
+        imageText.end()
         endWindowDrag()
     }
 
@@ -284,13 +305,35 @@ final class PinCanvasView: NSView {
         super.keyDown(with: event)
     }
 
+    override func selectAll(_ sender: Any?) { imageText.selectAll() }
+
+    @objc func copy(_ sender: Any?) {
+        guard let text = imageText.selectedText else { return }
+        let board = NSPasteboard.general
+        board.clearContents()
+        if !board.setString(text, forType: .string) { NSSound.beep() }
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        if !imageText.hasSelection { imageText.begin(at: imagePoint(event), clicks: 2) }
+        guard imageText.hasSelection else { return nil }
+        return imageText.copyMenu(target: self, copy: #selector(copy(_:)))
+    }
+
     func handleKeyEvent(_ event: NSEvent) -> Bool {
         if event.keyCode == 53 {
+            if imageText.clear() { return true }
             onClose?()
             return true
         }
         guard event.modifierFlags.contains(.command) else { return false }
         switch event.charactersIgnoringModifiers {
+        case "a" where imageText.ready:
+            selectAll(nil)
+            return true
+        case "c" where imageText.hasSelection:
+            copy(nil)
+            return true
         case "=", "+":
             zoomIn()
             return true
@@ -350,13 +393,15 @@ final class PinCanvasView: NSView {
 public final class PinWindowController: NSWindowController, NSWindowDelegate {
     private static var retained: [PinWindowController] = []
     private let canvas: PinCanvasView
+    private let selectText: Bool
 
     public static func retain(_ value: PinWindowController) {
         guard !retained.contains(where: { $0 === value }) else { return }
         retained.append(value)
     }
 
-    public init(image: EtchImage) {
+    public init(image: EtchImage, selectText: Bool = false) {
+        self.selectText = selectText
         let visible = NativeImage.screenUnderMouse()?.visibleFrame ?? CGRect(
             x: 0,
             y: 0,
@@ -388,6 +433,7 @@ public final class PinWindowController: NSWindowController, NSWindowDelegate {
         window.hasShadow = true
         window.hidesOnDeactivate = false
         window.isMovableByWindowBackground = true
+        window.acceptsMouseMovedEvents = true
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         window.becomesKeyOnlyIfNeeded = false
         window.minSize = NSSize(width: 204, height: 120)
@@ -400,7 +446,9 @@ public final class PinWindowController: NSWindowController, NSWindowDelegate {
         window.keyHandler = { [weak pinCanvas] event in
             pinCanvas?.handleKeyEvent(event) ?? false
         }
-        window.onEscape = { [weak window] in window?.close() }
+        window.onEscape = { [weak window, weak pinCanvas] in
+            if pinCanvas?.imageText.clear() != true { window?.close() }
+        }
         pinCanvas.onClose = { [weak window] in window?.close() }
     }
 
@@ -412,9 +460,11 @@ public final class PinWindowController: NSWindowController, NSWindowDelegate {
     public func show() {
         if let window { EtchDesign.reveal(window, activate: true) }
         window?.makeFirstResponder(canvas)
+        if selectText { canvas.imageText.start(canvas.image) }
     }
 
     public func windowWillClose(_ notification: Notification) {
+        canvas.imageText.stop()
         Self.retained.removeAll { $0 === self }
     }
 }

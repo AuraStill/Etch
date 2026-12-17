@@ -1,7 +1,7 @@
 # Etch
 
 > 轻量、极速、原生美观的 macOS 截图、标注与滚动长截图工作台。  
-> 基于 **Swift / AppKit + Objective-C (ScreenCaptureKit / ImageIO) + Rust** 单进程架构，零 WebView、零常驻 OCR 内存、完全离线。
+> 基于 **Swift / AppKit + Objective-C (ScreenCaptureKit / ImageIO) + Rust** 原生架构。识别在本机按需运行，完成后退出辅助进程。
 
 [![Latest Release](https://img.shields.io/github/v/release/AuraStill/Etch?label=Latest&color=0f766e)](https://github.com/AuraStill/Etch/releases/latest)
 [![License](https://img.shields.io/github/license/AuraStill/Etch?color=2563eb)](LICENSE)
@@ -14,14 +14,14 @@
 ## 核心特性
 
 - **极速框选截图**：交互覆盖层即时响应，支持 8 方向精准拖柄、方向键微调（`1pt` / `⇧ 10pt`）、双击或回车确认。
-- **智能滚动长截图**：基于 60 FPS `ScreenCaptureKit` 帧流 + Rust 增量拼接引擎 + Vision 恢复对齐，支持自动滚动、固定顶栏/底栏剔除、128 MiB 内存预算保护与多屏智能避让 HUD。
+- **双向长截图** 支持从页面顶部、底部或中间开始，向上或向下滚动，也可以中途折返。支持自动滚动、固定栏去重和多屏预览。
 - **原生标注与人体工学文字编辑**：
   - 10 种工具：`选择 (V)`、`矩形 (R)`、`箭头 (A)`、`画笔 (P)`、`荧光笔 (B)`、`文字 (T)`、`备注 (N)`、`步骤 (S)`、`马赛克 (M)`、`聚光 (H)`。
   - 备注/文字编辑支持**实时悬浮格式条**（`A− / 字号 / A+ / 完成`，不抢占输入焦点）、`⌘±` 实时调字号、多行自动增高、中文输入法安全 `Esc` 保护与连续创建。
   - 工具栏随窗口宽度调整，窄窗也能直接复制、保存、钉图和切换颜色。样式检视器支持自定义色板、HSB、不透明度和字号线宽调节。
 - **全功能输出与本地离线能力**：
   - 一键复制（ImageIO 无损 PNG + TIFF 双格式）、原子流式保存 PNG、悬浮钉图（支持长图分块缩放与拖拽）。
-  - 独立子进程 `EtchOCRHelper` 内存映射调用 Apple Vision，空闲 **0 MB** OCR 内存，完全离线。
+  - 开启「设置 → 本地文字识别」后，在编辑器或钉图上拖选简繁中文、英文、数字和常用标点。双击可选英文单词或连续数字，三击选整行。点「识别文字」可校对全文，再复制选区或全部内容。
   - 延迟 3 秒倒计时截图、最近 3 张本地历史记录快速二次编辑。
 
 ---
@@ -50,7 +50,7 @@ flowchart TB
     subgraph Core["Rust 静态核心库 (etch-core)"]
         FFI["ffi.rs<br/>C ABI 边界 / 异常隔离 / CMallocGuard"]
         Ann["AnnotationService<br/>文档校验 / 撤销重做 / 步骤重排"]
-        Stitch["DownwardStitcher<br/>零堆分配行匹配 / 固定栏剔除 / 128MiB 预算"]
+        Stitch["ScrollStitcher<br/>双向行匹配 / 固定栏剔除 / 128MiB 预算"]
     end
 
     subgraph Helper["独立按需子进程"]
@@ -94,7 +94,7 @@ flowchart TB
 
 ---
 
-当长截图预览分成两栏时，左侧全览框标出右侧放大的末尾区域。若滚动过快导致丢失重叠，请向上滚回已拼接的末尾，再慢慢向下滚动。无法恢复时，完成操作会保留已确认连续的部分并提示可能缺失。
+长截图可用滚轮、触控板或拖动滚动条。两栏预览中，左侧框出右侧放大的区域，随滚动方向切换到长图顶部或底部。若滚动过快，请退回上次的位置，慢慢滚过缺口。无法恢复时，点「完成」会保留已确认连续的部分并提示可能缺失。
 
 在设置中点按色块可将它设为首选色，右键可移除。也可以在下方直接输入 1 到 18 个六位十六进制色值，用逗号分隔。保存后，新打开的编辑器会使用这套色板。
 
@@ -108,7 +108,9 @@ flowchart TB
 | 选区覆盖层 | `Return` / `Esc` | 确认截图 / 退出截图 |
 | 标注编辑器 | `V / R / A / P / B / T / N / S / M / H` | 快速切换 10 种标注工具 |
 | 标注编辑器 | `⌘Z` / `⇧⌘Z` | 撤销 / 重做 |
-| 标注编辑器 | `⌘C` / `⌘S` / `Esc` | 复制 / 保存 PNG / 丢弃关闭 |
+| 标注编辑器 | `⌘C` / `⌘S` / `Esc` | 未选中文字时复制整图 / 保存 PNG / 丢弃关闭 |
+| 选择工具 `V` 或钉图 | `⌘C` / `⌘A` / `Esc` | 复制所选文字 / 全选图片文字 / 清除文字选区 |
+| 钉图 | `⌥` 拖动 | 从文字上拖动窗口 |
 | 标注编辑器 | `⌘+` / `⌘−` / `⌘0` / `空格拖拽` | 缩放画布 / 适应窗口 / 平移画布 |
 | 备注 / 文字编辑中 | `⌘+` / `⌘−` / `⌘0` | 实时调整字号 / 恢复默认字号 |
 | 备注 / 文字编辑中 | `⌘Return` / `Return` / `Esc` | 提交文字 / 换行 / 取消（保护输入法组字） |
@@ -159,7 +161,7 @@ Etch/
 │   ├── build-native.sh                # 构建并签名 Etch.app
 │   └── build-release.sh               # 打包发布 DMG 安装包
 └── native/
-    ├── Package.swift                  # SwiftPM 包配置（CEtchCore / CEtchNativeSupport / EtchKit / EtchApp / EtchOCRHelper）
+    ├── Package.swift                  # SwiftPM 包配置（CEtchCore / CEtchNativeSupport / EtchText / EtchKit / EtchApp / EtchOCRHelper）
     ├── Info.plist                     # macOS App 元信息与版本号
     ├── Resources/                     # 应用图标与资源文件
     ├── NativeSupport/                 # Objective-C 系统采集、选区覆盖层、ImageIO 导出
@@ -168,6 +170,7 @@ Etch/
     │   ├── CEtchCore/                 # Rust C ABI 头文件与 modulemap
     │   ├── EtchApp/                   # 应用入口 main.swift
     │   ├── EtchKit/                   # 核心 Swift 业务、编辑器、长截图会话与 UI
+    │   ├── EtchText/                  # 识别行、字符边界与阅读顺序
     │   └── EtchOCRHelper/             # 独立按需离线 OCR 子进程
     └── Tests/EtchKitTests/            # Swift 单元与 UI 工作流测试
 ```

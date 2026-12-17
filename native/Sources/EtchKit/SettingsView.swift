@@ -39,8 +39,8 @@ public struct SettingsView: View {
                             Button("更改…", action: chooseDirectory)
                         }
                         Divider()
-                        row("text.viewfinder", "本地文字识别", detail: "在标注栏显示 OCR，图片仅在本机处理") {
-                            Toggle("启用本地 OCR", isOn: $draft.value.ocrEnabled)
+                        row("text.viewfinder", "本地文字识别", detail: "在截图和钉图上拖选中英文，按 ⌘C 复制") {
+                            Toggle("启用本地文字识别", isOn: $draft.value.ocrEnabled)
                                 .toggleStyle(.switch).labelsHidden().controlSize(.small)
                         }
                     }

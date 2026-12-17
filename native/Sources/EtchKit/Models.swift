@@ -253,7 +253,7 @@ public struct Settings: Codable, Equatable, Sendable {
             in: .userDomainMask
         ).first?.path ?? ".",
         colorPresets: [EtchColor] = EtchColor.defaults,
-        ocrEnabled: Bool = false,
+        ocrEnabled: Bool = true,
         hotkeyRevision: UInt8 = 3
     ) {
         self.hotkey = hotkey

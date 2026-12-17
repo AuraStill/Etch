@@ -1,6 +1,7 @@
 #ifndef ETCH_NATIVE_SUPPORT_H
 #define ETCH_NATIVE_SUPPORT_H
 
+#include <CoreGraphics/CGGeometry.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -17,8 +18,20 @@ typedef struct {
   char *error;
 } EtchCaptureResult;
 
+// Both input rectangles use Quartz desktop points. The output rectangle
+// is in display-local points. Width and height are integral physical pixels.
+typedef struct {
+  CGRect sourceRect;
+  uint32_t width;
+  uint32_t height;
+} EtchCaptureGeometry;
+
+bool etch_capture_geometry(CGRect display, CGRect selection, double scale,
+                           EtchCaptureGeometry *geometry);
+
 typedef struct EtchScrollStreamHandle EtchScrollStreamHandle;
 
+// The recipient owns the malloc-allocated pixels and releases them with free.
 typedef void (*EtchStreamFrameCallback)(uint8_t *pixels, size_t length,
                                         uint32_t width, uint32_t height,
                                         void *context);

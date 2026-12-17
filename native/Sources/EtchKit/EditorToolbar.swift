@@ -267,7 +267,7 @@ final class EditorToolbar: NSResponder {
                 title: "识别文字",
                 symbol: "text.viewfinder",
                 action: #selector(recognizeText),
-                help: "识别图中文字（本地离线 OCR）"
+                help: "识别全部文字，也可在图上直接拖选"
             ))
         }
         let copy = makeButton(

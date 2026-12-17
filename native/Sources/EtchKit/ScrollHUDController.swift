@@ -15,7 +15,6 @@ final class ScrollHUDController: NSObject {
     func show(targetPID: pid_t?, selectionRect: CGRect) {
         hide()
         NSApplication.shared.unhideWithoutActivation()
-        let targetName = targetPID.flatMap { NSRunningApplication(processIdentifier: $0)?.localizedName } ?? "页面"
         let selection = NativeImage.appKitRect(fromQuartz: selectionRect)
         let screens = NSScreen.screens
         let screen = screens.first { $0.frame.contains(CGPoint(x: selection.midX, y: selection.midY)) }
@@ -47,7 +46,7 @@ final class ScrollHUDController: NSObject {
         panel.isMovableByWindowBackground = true
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
-        let root = ScrollHUDView(size: placement.frame.size, showsPreview: placement.showsPreview, targetName: targetName)
+        let root = ScrollHUDView(size: placement.frame.size, showsPreview: placement.showsPreview)
         root.auto.target = self
         root.auto.action = #selector(handleToggleAutoScroll)
         root.done.target = self
@@ -83,10 +82,9 @@ final class ScrollHUDController: NSObject {
     func setAutoScrolling(_ active: Bool) { send(.automatic(active)) }
     func updateNotice(_ message: String, warning: Bool) { send(.notice(message, warning: warning)) }
     func updateProgress(accepted: Int, fallback: Int) { send(.progress(accepted: accepted, fallback: fallback)) }
-    func updatePreview(_ image: EtchImage, outputHeight: UInt32) {
+    func updatePreview(_ image: EtchImage, extendingUp: Bool) {
         guard case .capturing = state.phase else { return }
-        view?.updateImage(image)
-        send(.height(outputHeight))
+        view?.updateImage(image, extendingUp: extendingUp)
     }
 
     private func showSelectionBorder(around selection: CGRect) {

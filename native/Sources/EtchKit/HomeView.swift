@@ -82,7 +82,7 @@ public struct HomeView: View {
                 VStack(spacing: EtchDesign.gap) {
                     CaptureButton(hotkey: captureHotKey, action: onCapture)
                     HStack(spacing: EtchDesign.gap) {
-                        CaptureOption(title: "滚动长截图", detail: "拼接网页或文档", symbol: "arrow.down.to.line",
+                        CaptureOption(title: "滚动长截图", detail: "上下滚动网页或文档", symbol: "arrow.up.arrow.down",
                                       tint: .teal, action: onScrollCapture)
                         CaptureOption(title: "延迟 3 秒截图", detail: "留出时间展开菜单", symbol: "timer",
                                       tint: .orange, action: onDelayedCapture)
@@ -322,14 +322,11 @@ private struct HistoryCard: View {
                 }
                 .frame(height: 96)
                 .clipShape(RoundedRectangle(cornerRadius: EtchDesign.controlRadius))
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(date, format: .dateTime.month().day().hour().minute())
-                        .font(.system(size: 12, weight: .medium).monospacedDigit())
-                    Text(dimensions)
-                        .font(.system(size: 11).monospacedDigit()).foregroundStyle(.secondary)
-                }
-                .padding(.leading, 4).padding(.trailing, 25)
-                .lineLimit(1).minimumScaleFactor(0.85)
+                Text(date, format: .dateTime.month().day().hour().minute())
+                    .font(.system(size: 12, weight: .medium).monospacedDigit())
+                    .frame(height: 24)
+                    .padding(.leading, 4).padding(.trailing, 25)
+                    .lineLimit(1).minimumScaleFactor(0.85)
             }
             .padding(7)
             .etchSurface(highlight: hovering, radius: 14)

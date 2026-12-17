@@ -157,6 +157,7 @@ public final class RustStitcher {
         case appended = 1
         case lostOverlap = 2
         case pending = 3
+        case unmatched = 4
     }
 
     private var handle: OpaquePointer?
@@ -271,7 +272,7 @@ public final class RustStitcher {
     @discardableResult
     func appendWithDelta(_ image: EtchImage, delta: Int) throws -> Bool {
         guard let handle else { throw RustCoreError.invalidHandle }
-        guard delta > 0, delta <= Int(UInt32.max) else { return false }
+        guard delta != 0, let signed = Int32(exactly: delta) else { return false }
         var error: UnsafeMutablePointer<CChar>?
         let status = image.rgba.withUnsafeBytes { raw in
             etch_core_stitcher_append_with_delta(
@@ -280,7 +281,7 @@ public final class RustStitcher {
                 raw.count,
                 image.width,
                 image.height,
-                UInt32(delta),
+                signed,
                 &error
             )
         }
@@ -288,6 +289,11 @@ public final class RustStitcher {
             throw RustCoreError.failure(consumeError(&error))
         }
         return status == 1
+    }
+
+    var extendingUp: Bool {
+        guard let handle else { return false }
+        return etch_core_stitcher_extending_up(handle) == 1
     }
 
     var outputHeight: UInt32 {

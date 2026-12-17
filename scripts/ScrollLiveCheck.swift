@@ -31,7 +31,7 @@ let page = """
    main.insertAdjacentHTML("beforeend",'<section><b>Project status · weekly update</b>Record '+n+' · Issue '+i+' — scheduled tasks &amp; engineering notes</section>');
   }
   function start(mode, positions, delay){
-   if(mode==='dynamic'){
+   if(mode.startsWith('dynamic')){
     document.body.insertAdjacentHTML('beforeend','<aside>● Live <span></span></aside><i></i>');
     let t=0;
     setInterval(()=>{
@@ -53,6 +53,12 @@ let page = """
   </script>
   """
 
+// Short selections reproduce a 120 pt wheel step with only 91 pt of overlap.
+// Use exactly the same page and offsets in either direction.
+func viewport(_ name: String) -> CGSize {
+  name.hasPrefix("short") ? CGSize(width: 796, height: 211) : CGSize(width: 660, height: 440)
+}
+
 @MainActor final class Host: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
   private var window: NSWindow?
   let args = CommandLine.arguments
@@ -65,8 +71,10 @@ let page = """
     DispatchQueue.global().asyncAfter(deadline: .now() + 30) { exit(3) }
     let screen = NSScreen.screens[index]
     let frame = screen.visibleFrame
+    let size = viewport(args[3])
     let rect = CGRect(
-      x: floor(frame.midX - 330), y: floor(frame.midY - 220), width: 660, height: 440)
+      x: floor(frame.midX - size.width / 2), y: floor(frame.midY - size.height / 2),
+      width: size.width, height: size.height)
     let config = WKWebViewConfiguration()
     config.websiteDataStore = .nonPersistent()
     config.userContentController.add(self, name: "status")
@@ -80,7 +88,8 @@ let page = """
     window.ignoresMouseEvents = true
     window.orderBack(nil)
     web.navigationDelegate = self
-    web.loadHTMLString(page, baseURL: nil)
+    let start = args[3] == "middle" ? 1200 : (args[3].hasSuffix("Up") ? 2400 : 0)
+    web.loadHTMLString(page + "<script>main.scrollTo(0, \(start))</script>", baseURL: nil)
   }
   func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
     guard let window else { exit(2) }
@@ -130,6 +139,18 @@ enum Failure: Error { case failed(String) }
     let trace: [Int]
     let delay: Int
     switch name {
+    case "short", "shortUp":
+      trace = name.hasSuffix("Up") ? fast.map { 2400 - $0 } : fast
+      delay = 115
+    case "fastUp", "dynamicUp":
+      trace = fast.map { 2400 - $0 }
+      delay = name == "fastUp" ? 44 : 85
+    case "middle":
+      trace = Array(stride(from: 1080, through: 0, by: -120)) + fast
+      delay = 64
+    case "rewindUp":
+      trace = [2280, 2170, 2030, 2090, 2120, 2280, 2400, 2260] + fast.map { 2400 - $0 }
+      delay = 68
     case "rush":
       trace = Array(stride(from: 80, through: 2400, by: 80))
       delay = 20
@@ -178,12 +199,15 @@ enum Failure: Error { case failed(String) }
       throw Failure.failed("Invalid window")
     }
     let scale = info[3]
-    let rect = CGRect(x: info[1], y: info[2], width: 660, height: 440)
+    let size = viewport(name)
+    let rect = CGRect(origin: CGPoint(x: info[1], y: info[2]), size: size)
+    let expectedWidth = Int(size.width) * scale
+    let initialHeight = Int(size.height) * scale
     print("start", index, name, "scale", scale, rect)
     fflush(stdout)
     try await pause(400)
     let image = try await Task.detached { try NativeImage.captureWindow(id, rect: rect) }.value
-    guard image.width == 660 * scale && image.height == 440 * scale else {
+    guard image.width == expectedWidth && image.height == initialHeight else {
       throw Failure.failed("initial \(image.width)x\(image.height)")
     }
     let session = try ScrollCaptureSession(
@@ -200,7 +224,7 @@ enum Failure: Error { case failed(String) }
     guard ready else { throw Failure.failed("stream timeout") }
     try input.fileHandleForWriting.write(contentsOf: Data("go\n".utf8))
     let end = await reply()
-    guard end.hasPrefix("end 2400") else { throw Failure.failed("scroll failed: " + end) }
+    guard end.hasPrefix("end \(trace.last ?? -1)") else { throw Failure.failed("scroll failed: " + end) }
     try await pause(250)
     session.finishFromUser()
     for _ in 0..<240 where output == nil { try await pause(50) }
@@ -208,7 +232,7 @@ enum Failure: Error { case failed(String) }
     let img = result.image
     let width = Int(img.width)
     let height = Int(img.height)
-    guard width == 660 * scale, height >= 440 * scale, img.rgba.count == width * height * 4 else {
+    guard width == expectedWidth, height >= initialHeight, img.rgba.count == width * height * 4 else {
       throw Failure.failed("Bad RGBA layout")
     }
     var wrong = 0
@@ -229,8 +253,8 @@ enum Failure: Error { case failed(String) }
     }
     // A deliberate non-overlapping jump should stop at the last
     // trustworthy offset (260) and tell the user that content is missing.
-    let expected = (name == "jump" ? 700 : 2840) * scale
-    let correct = height == expected && width == 660 * scale && wrong == 0
+    let expected = initialHeight + (name == "jump" ? 260 : 2400) * scale
+    let correct = height == expected && width == expectedWidth && wrong == 0
     let warn = result.warning ?? ""
     print(
       "result", index, name, "height", height, "expected", expected, "bad", wrong, "seams", breaks,
@@ -241,8 +265,7 @@ enum Failure: Error { case failed(String) }
       let root = URL(fileURLWithPath: dir)
       try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
       try NativeImage.writePNG(img, to: root.appendingPathComponent(filename + ".png").path)
-      let log = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-        .appendingPathComponent("com.etch.screenshot/scroll-diagnostic.txt")
+      let log = root.appendingPathComponent("scroll-diagnostic.txt")
       try? Data(contentsOf: log).write(to: root.appendingPathComponent(filename + ".txt"))
     }
     guard correct, name == "jump" ? warn.contains("缺失") : warn.isEmpty else {
@@ -266,10 +289,26 @@ enum Failure: Error { case failed(String) }
           exit(2)
         }
         var failures = 0
-        let screens = NSScreen.screens.indices
+        let available = NSScreen.screens.indices
+        let screens: [Int]
+        if let filter = ProcessInfo.processInfo.environment["ETCH_LIVE_DISPLAY"] {
+          guard let index = Int(filter), available.contains(index) else {
+            print("No display at index", filter)
+            exit(2)
+          }
+          screens = [index]
+        } else {
+          screens = Array(available)
+        }
         guard !screens.isEmpty else { exit(2) }
+        let cases = ["short", "shortUp", "fastUp", "rewindUp", "middle", "dynamicUp", "fast", "rush", "rewind", "dynamic", "return", "jump"]
+        let selected = Set(args.dropFirst())
+        guard selected.isSubset(of: Set(cases)) else {
+          print("Unknown test case", selected.subtracting(cases))
+          exit(2)
+        }
         for index in screens {
-          for name in ["fast", "rush", "rewind", "dynamic", "return", "jump"] {
+          for name in cases where selected.isEmpty || selected.contains(name) {
             do { try await Check().run(index, name) } catch {
               print("FAILED", error)
               failures += 1

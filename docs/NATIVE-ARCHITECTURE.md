@@ -9,7 +9,7 @@
 Etch 采用 **单应用主进程 + 独立按需 OCR 子进程** 模型，摒弃 WebView/Electron/Tauri 运行时，消除跨运行时图像序列化开销：
 
 - **主进程（`Etch.app`）**：Swift/AppKit 外壳 + 按需 SwiftUI 页面 + Objective-C 系统采集桥接 + 静态链接的 Rust 核心库（`libetch_core.a`）。
-- **按需子进程（`EtchOCRHelper`）**：仅在用户点击「识别文字」时短暂启动，通过内存映射（`.mappedIfSafe`）读取 RGBA 像素并执行 Apple Vision 识别，识别结束后退出。主进程在滚动配准恢复时也可能调用 Vision。
+- **按需子进程（`EtchOCRHelper`）**：开启「本地文字识别」后，编辑器和钉图异步启动识别。辅助进程用 `.mappedIfSafe` 读取私有临时目录中的 RGBA 文件，使用 Apple Vision 识别后退出。关闭窗口会取消待处理的图上选字请求。主进程在滚动配准恢复时也可能调用 Vision。
 
 ```mermaid
 flowchart LR
@@ -21,7 +21,7 @@ flowchart LR
         Editor["原生标注与输出层<br/>EditorWindowController / EditorCanvasView<br/>EditorBaseImageView / AnnotationRenderer / EditorOutput"]
         Pin["悬浮钉图层<br/>PinWindowController (2048px 缩略+分块)"]
         ObjC["Objective-C 原生支持 (CEtchNativeSupport)<br/>etch_capture.m / etch_overlay.m / etch_image.m"]
-        Rust["Rust 静态核心 (etch-core)<br/>ffi.rs / AnnotationService / DownwardStitcher"]
+        Rust["Rust 静态核心 (etch-core)<br/>ffi.rs / AnnotationService / ScrollStitcher"]
 
         Shell --> SwiftUI
         Shell --> Capture
@@ -60,7 +60,7 @@ flowchart LR
 | 应用编排 | `AppController.swift`、`AppMenus.swift`、`HotKeyManager.swift`、`Persistence.swift` | 菜单栏入口、Carbon 全局快捷键、设置持久化、历史记录上限（3 条）管理与退出前采集会话清理 |
 | 界面基础 | `EtchDesign.swift`、`SwiftUIViews.swift` | 浅色和深色语义色、卡片与浮窗、按钮交互、窗口显示及减少动态效果 |
 | 首页与设置 | `HomeView.swift`、`SettingsView.swift`、`SettingsDraft.swift` | 首页按历史 ID 取消旧加载，设置草稿与持久化共用校验逻辑，保存前允许编辑不完整的色值 |
-| 采集与长截图 | `CaptureCoordinator.swift`、`ScrollCaptureSession.swift`、`ScrollCaptureCommitPolicy.swift`、`ScrollCaptureVisionAlignment.swift` | 普通框选截图、60 FPS SCK 帧流消费、帧合并队列、自动滚动闭环与 Vision 恢复对齐 |
+| 采集与长截图 | `CaptureCoordinator.swift`、`ScrollCaptureSession.swift`、`ScrollFrames.swift`、`ScrollCaptureCommitPolicy.swift`、`ScrollCaptureVisionAlignment.swift` | 普通框选截图、60 FPS SCK 帧流消费、帧合并队列、自动滚动闭环与 Vision 恢复对齐 |
 | 悬浮控制 HUD | `ScrollHUDController.swift`、`ScrollHUDLayout.swift`、`ScrollHUDView.swift`、`ScrollPresentation.swift`、`DelayedCaptureController.swift` | 长截图多屏智能避让浮窗（实时预览、自动滚动、黏性告警）与 3 秒倒计时毛玻璃浮窗 |
 | 标注编辑器 | `EditorWindowController.swift`、`EditorToolbar.swift`、`EditorCanvasView.swift`、`AnnotationTextView.swift`、`EditorNotice.swift` | 窗口管理输出，工具栏负责布局和命令，画布处理标注，文字编辑和可穿透的反馈浮层独立维护 |
 | 渲染与样式 | `AnnotationRenderer.swift`、`AnnotationStyle.swift`、`AnnotationStyleInspector.swift`、`ImageZoomGeometry.swift`、`ImageTileRenderer.swift` | CoreGraphics 实时绘制与导出光栅化（共享同一绘制逻辑，所见即所得）、样式检视器与缩放几何 |
@@ -70,13 +70,14 @@ flowchart LR
 #### 界面状态与资源生命周期
 
 - 菜单栏把 AppKit 动作转换为 `AppMenus.Command`。每次打开菜单时读取倒计时、选区和 `ScrollPresentation.phase`。长图状态进入收尾阶段后，迟到的高度、提示和自动滚动事件均不再刷新界面。
-- 实时预览按长宽比显示全图或全图加末尾局部。两者共用拼接器的有界预览。紧凑浮窗只显示状态、高度、操作提示和按钮。
+- 长截图浮窗只保留操作提示、必要告警和按钮。空间充足时显示有界预览，长图局部随新增内容切换到顶部或底部。帧数、像素高度和采集方式留在诊断信息中。
 - 标注工具和紧凑菜单共享工具顺序、图标、快捷键及当前选择。工具栏按窗口宽度和 OCR 开关决定显示分组。调色菜单和样式弹窗都使用本次编辑的设置快照，保存位置在导出时读取。
 - 编辑器与钉图共用 `ImageTileRenderer`，根据当前窗口的屏幕倍率选取缩略图或原图，再按脏矩形裁切。复制预览独立于常驻钉图，新复制和新截图都取消旧预览及其关闭任务。
 
 ### 2.2 Objective-C 系统能力层（`native/NativeSupport/`）
 
 - `etch_capture.m`：
+  - `etch_capture_geometry` 统一将 Quartz 选区投影到屏幕局部坐标，单帧和视频流共用窗口过滤、像素尺寸和色彩配置。
   - 单帧区域截图（WindowServer `OnScreenBelowWindow` + `SCScreenshotManager` 原子三态 `EtchScreenshotBox` 防超时泄漏）；
   - 60 FPS `SCStream` 窗口精准采集，通过 `SCStreamFrameInfoStatus == SCFrameStatusComplete` 过滤空闲/无效帧，并实现 `stream:didStopWithError:`；
   - `SCShareableContent` 分场景缓存策略（窗口采集绕过缓存防漏新窗口，显示器列表 5s TTL）；
@@ -92,8 +93,8 @@ flowchart LR
 
 - `domain/annotation.rs` & `domain/color.rs`：不可变语义的标注领域模型、坐标/透明度边界校验、步骤编号连续压缩与重排算法。
 - `services/annotation_service.rs`：快照式撤销/重做历史栈与批量改色。
-- `services/stitch_service.rs`：`DownwardStitcher` 负责方向判断、候选验证、固定栏分离和待提交帧。长图扩展受 128 MiB 和 32,768 行预算约束。预览直接采样输出缓冲区。
-- `services/stitch_service/registration.rs` 负责双向唯一匹配、周期检测和历史行索引，详见[滚动长截图的重复检测与回归测试](SCROLL-STITCHING.md)。
+- `services/stitch_service.rs`：`ScrollStitcher` 保留上下两端的视口，通过 `Edge` 选择拼接端。上下滚动共享重叠验证、局部刷新检测、待确认帧和断点恢复逻辑。双端队列 `VecDeque<u8>` 的输出像素共享 128 MiB 和 32,768 行预算。预览直接采样两段缓冲区。
+- `services/stitch_service/registration.rs` 负责双向唯一匹配、周期检测和历史行索引。`services/stitch_service/alignment.rs` 统一验证候选位移与内容一致性，详见[滚动长截图的重复检测与回归测试](SCROLL-STITCHING.md)。
 - `ffi.rs`：C ABI 导出边界，文档和拼接操作用 `catch_unwind` 将可展开的 panic 转成错误状态；使用 `checked_rgba_len` 防维度溢出；`etch_core_stitcher_push_owned` 通过 RAII `CMallocGuard` 严格使用 C `free` 释放外来堆内存，杜绝跨分配器 UB。
 
 ---
@@ -109,7 +110,7 @@ sequenceDiagram
     participant Ovl as etch_overlay.m
     participant Cap as etch_capture.m
     participant Session as ScrollCaptureSession
-    participant Rust as DownwardStitcher (Rust)
+    participant Rust as ScrollStitcher (Rust)
 
     User->>Coord: 触发截图 (快捷键 / 首页)
     Coord->>Ovl: 立即显示全屏选区覆盖层
@@ -130,11 +131,13 @@ sequenceDiagram
             Session->>Rust: matchFrame(rgba) + 滚轮预期位移
             alt 正常匹配 / 确认
                 Rust-->>Session: appended / pending + 2x2 实时预览
-            else 短暂失配
-                Session->>Session: ScrollCaptureVisionAlignment 恢复位移估计
-                Session->>Rust: appendWithDelta(frame, delta)
-            else 持续失去重叠
-                Rust-->>Session: 保留最后可拼接位置，提示回滚补拍
+            else 静止或已覆盖
+                Rust-->>Session: unchanged，保留两端
+            else 位置未知
+                Rust-->>Session: unmatched / lostOverlap
+                Session->>Session: ScrollFrameMatcher 请求 Vision 估计
+                Session->>Rust: appendWithDelta(frame, delta) 复核候选
+                Note over Session,Rust: 连续失配时提示回滚补拍
             end
         end
         User->>Session: 点击「完成」
@@ -165,6 +168,8 @@ flowchart LR
     Output -- "用户点击取消 / 出错" --> Rollback["output.discard()<br/>清理暂存 PNG 与历史文件"]
 ```
 
+图上选字通过共享模块 `EtchText` 返回文本、行框和按 Core Text 字宽估算的字符边界。长图每 1100 像素分段，两端各多读 128 像素，接缝处按相交行框去重。`ImageTextSelection` 按图像像素纵坐标分桶，选区随画布缩放，复制时跳过与马赛克相交的原始行。高亮仅绘制在界面上。全文识别复用未标注图的结果，有标注时重新识别渲染图。
+
 导出使用触发操作时的文档快照。导出完成及延迟关窗前分别比对当前文档和文字草稿。若有新增修改，保留编辑器并提示用户已导出上一版。
 
 ---
@@ -177,7 +182,7 @@ Etch 严格遵守 **单所有者（Single Owner）** 原则，禁止任何跨语
 flowchart TD
     A["ScreenCaptureKit CVPixelBuffer (C 锁读)"] -->|"vImage 拷贝到 malloc 缓冲区"| B["EtchStreamFrameCallback (转移所有权)"]
     B -->|"Data(bytesNoCopy:deallocator:.free)"| C["Swift EtchImage"]
-    C -->|"slice 只读借用 + Rust Vec 拷贝"| D["Rust DownwardStitcher"]
+    C -->|"slice 只读借用 + Rust Vec 拷贝"| D["Rust ScrollStitcher"]
     D -->|"into_boxed_slice + mem::forget -> EtchNativeBuffer"| E["Swift RustBufferOwner"]
     E -->|"deinit 调用 etch_core_buffer_free"| F["Rust 分配器安全释放"]
 ```
@@ -202,9 +207,12 @@ flowchart TD
 
 ## 6. 质量与测试体系
 
+- `ImageTextTests` 覆盖中英文、反向跨行、缩放、遮挡和识别未完成时的复制。先运行 `./scripts/build-native.sh`，再运行 `ETCH_OCR_HELPER_PATH="$PWD/native/build/Etch.app/Contents/Helpers/EtchOCRHelper" swift test --package-path native --filter ImageTextTests` 可包含真实 Vision 测试。
+
+- `ScrollPipelineTests` 验证横竖屏与多种缩放比例、坐标往返、相邻屏幕边界、失配恢复和立即结束。Rust 的 `stitch_service/tests.rs` 覆盖随机双向轨迹及局部延迟刷新。
 - `PresentationTests` 覆盖采集阶段转换、延迟取消、历史缩略图淘汰、设置校验、工具图标和快捷键、自定义色板第二行，以及 OCR 开关组合下工具栏各宽度临界点。
 - `./scripts/test-native.sh` 依次运行 Rust 格式检查、单元测试和严格 Clippy 检查，重建 Release 静态库后运行 Swift、AppKit、原生桥接与 FFI 测试。
 - `swift test --package-path native -Xswiftc -strict-concurrency=complete -Xswiftc -warnings-as-errors` 检查完整的 Swift 并发隔离。运行前先生成 Rust 静态库。
-- `./scripts/test-scroll-browser.sh` 在本机 Chromium 中生成三类页面，逐像素核对九组滚动轨迹并执行 Vision 配准测试。环境、性能和复现方法见[长截图测试说明](SCROLL-STITCHING.md)。
+- `./scripts/test-scroll-browser.sh` 在本机 Chromium 中生成三类页面，逐像素核对 18 组固定轨迹并执行 Vision 配准测试。环境、性能和复现方法见[长截图测试说明](SCROLL-STITCHING.md)。
 - `./scripts/test-scroll-live.sh` 在已连接的显示器上启动本地 WebKit 测试窗口，使用 ScreenCaptureKit 和实际会话检查连续性及断点恢复。
 - AppKit 测试使用 `AppKitTestCase` 在首次合成按钮点击前处理一次启动事件。SwiftPM 的 XCTest 宿主没有应用主事件循环。独立的 AppKit 对照实验中，直接调用可见按钮的 `performClick` 可留下 448 字节的 HIToolbox 事件分配，正常事件循环及预处理启动事件的 XCTest 均未报告该分配。另有 96 字节源于 XCTest 为字号工具栏约束冲突解析调试符号，工具栏改为先测量按钮栈、再安装约束。两项检查均未使用泄漏过滤规则。

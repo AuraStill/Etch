@@ -1,8 +1,8 @@
 import CoreGraphics
 
 struct ScrollHUDLayout: Equatable {
-    static let fullSize = CGSize(width: 292, height: 304)
-    static let compactSize = CGSize(width: 292, height: 142)
+    static let fullSize = CGSize(width: 292, height: 268)
+    static let compactSize = CGSize(width: 292, height: 100)
     private static let gap: CGFloat = 12
 
     let frame: CGRect

@@ -4,43 +4,36 @@ import XCTest
 
 @MainActor
 final class PresentationTests: AppKitTestCase {
-    func testScrollUpdatesPreserveHeightAndOnlyNewMatchesClearAWarning() {
+    func testScrollHUDHidesDiagnosticsAndOnlyNewMatchesClearAWarning() {
         var state = ScrollPresentation()
         state.start()
-        state.receive(.height(2580))
         state.receive(.progress(accepted: 3, fallback: 0))
         state.receive(.notice("请回滚", warning: true))
         state.receive(.activity)
         state.receive(.progress(accepted: 3, fallback: 2))
         state.receive(.notice("过期提示", warning: false))
-        XCTAssertEqual(state.height, 2580)
-        XCTAssertEqual(state.notice, "请回滚")
+        XCTAssertEqual(state.status, "请回滚")
         XCTAssertTrue(state.warning)
         state.receive(.progress(accepted: 4, fallback: 2))
         XCTAssertFalse(state.warning)
-        XCTAssertTrue(state.notice.contains("重新对齐"))
-        XCTAssertEqual(state.status, "已拼接 4 帧")
-        XCTAssertEqual(state.height, 2580)
+        XCTAssertEqual(state.status, "滚动长截图")
     }
 
     func testFinishingIgnoresLatePreviewActivityAndAutoScroll() {
         var state = ScrollPresentation()
-        state.receive(.height(12))
+        state.receive(.activity)
         XCTAssertEqual(state, ScrollPresentation())
         state.start()
         state.receive(.automatic(true))
-        state.receive(.height(910))
         state.receive(.finish)
         let frozen = state
         state.receive(.notice("过期警告", warning: true))
         state.receive(.progress(accepted: 9, fallback: 1))
-        state.receive(.height(920))
         state.receive(.automatic(true))
         state.receive(.activity)
         XCTAssertEqual(state, frozen)
         state.start()
         XCTAssertEqual(state.phase, .capturing(automatic: false))
-        XCTAssertEqual(state.height, 0)
     }
 
     func testSettingsPreserveAlphaRevisionAndUneditedFields() throws {

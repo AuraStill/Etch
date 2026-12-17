@@ -176,8 +176,8 @@ public final class AppController: NSObject {
         captureCoordinator.onScrollProgress = { [weak self] accepted, fallback in
             self?.scrollHUD.updateProgress(accepted: accepted, fallback: fallback)
         }
-        captureCoordinator.onScrollPreview = { [weak self] image, outputHeight in
-            self?.scrollHUD.updatePreview(image, outputHeight: outputHeight)
+        captureCoordinator.onScrollPreview = { [weak self] image, extendingUp in
+            self?.scrollHUD.updatePreview(image, extendingUp: extendingUp)
         }
         captureCoordinator.onScrollActivity = { [weak self] in
             self?.scrollHUD.markScrollActivity()
@@ -195,13 +195,12 @@ public final class AppController: NSObject {
         }
         captureCoordinator.onComplete = { [weak self] output in
             guard let self else { return }
-            let fromScroll = self.scrollHUD.state.phase != .idle
             self.endScrollPresentation()
-            self.openEditor(output, fromScrollCapture: fromScroll)
+            self.openEditor(output)
         }
     }
 
-    private func openEditor(_ output: CaptureOutput, fromScrollCapture: Bool = false) {
+    private func openEditor(_ output: CaptureOutput) {
         do {
             let controller = try EditorWindowController(
                 capture: EditorCapture(
@@ -221,11 +220,6 @@ public final class AppController: NSObject {
                 self?.quickPreview.show(image)
             }
             controller.show()
-            if fromScrollCapture, output.warning == nil {
-                controller.showCompletionFeedback(
-                    "长截图已完成（\(output.image.width) × \(output.image.height)）"
-                )
-            }
             PerformanceProbe.mark("editor_ready")
         } catch {
             presentError(error)
@@ -248,7 +242,7 @@ public final class AppController: NSObject {
                 do {
                     try self.historyStore.remove(id: id)
                 } catch {
-                    self.presentError(error)
+                    self.presentError(error, fallback: "无法删除这张截图，请重试。")
                 }
             }
         )
@@ -272,8 +266,9 @@ public final class AppController: NSObject {
 
     private func pinLatestScreenshot() {
         guard let entry = historyStore.list().first else { return }
+        let selectText = settingsStore.settings.ocrEnabled
         loadHistoryImage(entry.id) { image in
-            let pin = PinWindowController(image: image)
+            let pin = PinWindowController(image: image, selectText: selectText)
             PinWindowController.retain(pin)
             pin.show()
         }
@@ -289,7 +284,7 @@ public final class AppController: NSObject {
             guard !Task.isCancelled, let self else { return }
             self.historyImageTask = nil
             guard self.historyStore.list().contains(where: { $0.id == id }) else { return }
-            do { completion(try result.get()) } catch { self.presentError(error) }
+            do { completion(try result.get()) } catch { self.presentError(error, fallback: "无法打开这张截图，原图可能已被移除。") }
         }
     }
 
@@ -306,7 +301,7 @@ public final class AppController: NSObject {
             homeWindowController = nil
             return nil
         } catch {
-            return error.localizedDescription
+            return error is HotKeyError || error is PreferenceError ? error.localizedDescription : "无法保存设置，请重试。"
         }
     }
 
@@ -356,18 +351,20 @@ public final class AppController: NSObject {
         }
     }
 
-    private func presentError(_ error: Error) {
+    private func presentError(_ error: Error, fallback: String = "无法完成截图，请重新选择区域后再试。") {
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "Etch 操作失败"
-        alert.informativeText = error.localizedDescription
-        if error.localizedDescription.contains("屏幕录制权限") {
+        let permission = error.localizedDescription.contains("屏幕录制权限")
+        if permission {
+            alert.messageText = "需要屏幕录制权限"
+            alert.informativeText = "请在系统设置中允许 Etch 录制屏幕，然后重新打开 Etch。"
             alert.addButton(withTitle: "打开系统设置")
             alert.addButton(withTitle: "关闭")
             if alert.runModal() == .alertFirstButtonReturn {
                 NativeImage.openPermissionSettings()
             }
         } else {
+            alert.messageText = error is HotKeyError ? error.localizedDescription : fallback
             alert.addButton(withTitle: "好")
             alert.runModal()
         }

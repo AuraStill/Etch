@@ -22,26 +22,11 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct {
-  uint8_t *pixels;
-  size_t length;
-  uint32_t width;
-  uint32_t height;
-  char *error;
-} EtchCaptureResult;
+#include "include/EtchNativeSupport.h"
 
-// The callback takes ownership of `pixels`. The native producer intentionally
-// does not release it after the call; Rust must move it into an owned buffer.
-typedef void (*EtchStreamFrameCallback)(uint8_t *pixels, size_t length,
-                                        uint32_t width, uint32_t height,
-                                        void *context);
-
-typedef void (*EtchStreamStoppedCallback)(int32_t error_code,
-                                          const char *message, void *context);
-
-typedef struct {
+struct EtchScrollStreamHandle {
   void *object;
-} EtchScrollStreamHandle;
+};
 
 static char etch_sample_queue_key;
 static id etch_scroll_monitor = nil;
@@ -308,6 +293,106 @@ static CGImageRef etch_capture_sck_image_sync(
 static int32_t etch_capture_image_result(CGImageRef image,
                                          EtchCaptureResult *result);
 
+static bool valid_capture_rect(CGRect rect) {
+  return rect.size.width > 0 && rect.size.height > 0 &&
+         isfinite(CGRectGetMinX(rect)) && isfinite(CGRectGetMinY(rect)) &&
+         isfinite(CGRectGetMaxX(rect)) && isfinite(CGRectGetMaxY(rect));
+}
+
+bool etch_capture_geometry(CGRect display, CGRect selection, double scale,
+                           EtchCaptureGeometry *geometry) {
+  if (!geometry || !valid_capture_rect(display) || !valid_capture_rect(selection) ||
+      !isfinite(scale) || scale <= 0 || !CGRectContainsRect(display, selection)) {
+    return false;
+  }
+  double w = round(selection.size.width * scale);
+  double h = round(selection.size.height * scale);
+  if (w < 1 || h < 1 || w > UINT32_MAX || h > UINT32_MAX ||
+      w * h > SIZE_MAX / 4) {
+    return false;
+  }
+  geometry->sourceRect = CGRectOffset(selection, -display.origin.x, -display.origin.y);
+  geometry->width = (uint32_t)w;
+  geometry->height = (uint32_t)h;
+  return true;
+}
+
+// ScreenCaptureKit already reports the oriented display bounds in desktop
+// points. A selection belongs to exactly one display, even at a shared edge.
+static SCContentFilter *etch_capture_filter(
+    SCShareableContent *content, uint32_t windowID, CGRect rect,
+    SCStreamConfiguration *configuration, NSString **failure)
+    API_AVAILABLE(macos(13.0)) {
+  SCDisplay *display = nil;
+  for (SCDisplay *candidate in content.displays) {
+    if (CGRectContainsRect(candidate.frame, rect)) {
+      display = candidate;
+      break;
+    }
+  }
+  if (!display) {
+    if (failure) *failure = @"截图区域已超出屏幕范围，请重新选择。";
+    return nil;
+  }
+
+  SCContentFilter *filter = nil;
+  if (windowID != 0) {
+    for (SCWindow *window in content.windows) {
+      if (window.windowID == windowID) {
+        filter = [[SCContentFilter alloc] initWithDisplay:display
+                                        includingWindows:@[window]];
+        break;
+      }
+    }
+    // Never substitute another application's window when the target closes.
+    if (!filter) {
+      if (failure) *failure = @"所选窗口已关闭，请重新选择。";
+      return nil;
+    }
+  } else {
+    NSArray *excluded = @[];
+    pid_t ownPID = NSProcessInfo.processInfo.processIdentifier;
+    for (SCRunningApplication *app in content.applications) {
+      if (app.processID == ownPID) {
+        excluded = @[app];
+        break;
+      }
+    }
+    filter = [[SCContentFilter alloc] initWithDisplay:display
+                               excludingApplications:excluded exceptingWindows:@[]];
+  }
+
+  CGFloat scale = 0;
+  if (@available(macOS 14.0, *)) {
+    scale = filter.pointPixelScale;
+  }
+  if (!isfinite(scale) || scale <= 0) {
+    for (NSScreen *screen in NSScreen.screens) {
+      NSNumber *number = screen.deviceDescription[@"NSScreenNumber"];
+      if (number.unsignedIntValue == display.displayID) {
+        scale = screen.backingScaleFactor;
+        break;
+      }
+    }
+  }
+  EtchCaptureGeometry geometry;
+  if (!etch_capture_geometry(display.frame, rect, scale, &geometry)) {
+    if (failure) *failure = @"无法确定截图区域的像素尺寸，请重新选择。";
+    return nil;
+  }
+  configuration.sourceRect = geometry.sourceRect;
+  configuration.width = geometry.width;
+  configuration.height = geometry.height;
+  configuration.pixelFormat = kCVPixelFormatType_32BGRA;
+  configuration.colorSpaceName = kCGColorSpaceSRGB;
+  configuration.showsCursor = NO;
+  configuration.scalesToFit = NO;
+  if (@available(macOS 14.0, *)) {
+    configuration.preservesAspectRatio = YES;
+  }
+  return filter;
+}
+
 int32_t etch_capture_rect_rgba(double x, double y, double width, double height,
                                EtchCaptureResult *result) {
   if (result == NULL) {
@@ -326,53 +411,14 @@ int32_t etch_capture_rect_rgba(double x, double y, double width, double height,
         return -1;
       }
 
-      CGRect rect = CGRectMake(x, y, width, height);
-      CGPoint center = CGPointMake(CGRectGetMidX(rect), CGRectGetMidY(rect));
-      SCDisplay *display = nil;
-      for (SCDisplay *candidate in content.displays) {
-        if (CGRectContainsPoint(candidate.frame, center)) {
-          display = candidate;
-          break;
-        }
-      }
-      if (display == nil && content.displays.count > 0) {
-        display = content.displays.firstObject;
-      }
-      if (display == nil) {
-        result->error = copy_error(@"No display is available for capture");
+      SCStreamConfiguration *configuration = [[SCStreamConfiguration alloc] init];
+      NSString *failure = nil;
+      SCContentFilter *filter = etch_capture_filter(
+          content, 0, CGRectMake(x, y, width, height), configuration, &failure);
+      if (filter == nil) {
+        result->error = copy_error(failure);
         return -1;
       }
-
-      NSMutableArray<SCRunningApplication *> *excluded =
-          [NSMutableArray array];
-      pid_t own_pid = NSProcessInfo.processInfo.processIdentifier;
-      for (SCRunningApplication *application in content.applications) {
-        if (application.processID == own_pid) {
-          [excluded addObject:application];
-          break;
-        }
-      }
-      SCContentFilter *filter =
-          [[SCContentFilter alloc] initWithDisplay:display
-                              excludingApplications:excluded
-                                   exceptingWindows:@[]];
-      SCStreamConfiguration *configuration =
-          [[SCStreamConfiguration alloc] init];
-      configuration.sourceRect =
-          CGRectMake(x - display.frame.origin.x, y - display.frame.origin.y,
-                     width, height);
-      CGFloat scale = filter.pointPixelScale;
-      if (!isfinite(scale) || scale <= 0) {
-        scale = display.width / MAX(display.frame.size.width, 1);
-      }
-      configuration.width = (size_t)llround(width * scale);
-      configuration.height = (size_t)llround(height * scale);
-      configuration.showsCursor = NO;
-      configuration.pixelFormat = kCVPixelFormatType_32BGRA;
-      configuration.colorSpaceName = kCGColorSpaceSRGB;
-      configuration.scalesToFit = NO;
-      configuration.preservesAspectRatio = YES;
-
       NSError *capture_error = nil;
       CGImageRef image =
           etch_capture_sck_image_sync(filter, configuration, &capture_error);
@@ -466,42 +512,10 @@ int32_t etch_capture_rect_window_rgba(uint32_t window_id, double x, double y,
       // Bypass cache so newly opened or moved windows are always found accurately.
       SCShareableContent *content =
           etch_shareable_content_sync(NO, &content_error);
-      SCWindow *target_window = nil;
-      if (content != nil) {
-        for (SCWindow *candidate in content.windows) {
-          if (candidate.windowID == (CGWindowID)window_id) {
-            target_window = candidate;
-            break;
-          }
-        }
-      }
-      SCDisplay *display = nil;
-      CGPoint center = CGPointMake(x + width / 2, y + height / 2);
-      for (SCDisplay *candidate in content.displays) {
-        if (CGRectContainsPoint(candidate.frame, center)) {
-          display = candidate;
-          break;
-        }
-      }
-      if (target_window != nil && display != nil) {
-        SCContentFilter *filter = [[SCContentFilter alloc]
-            initWithDisplay:display includingWindows:@[target_window]];
-        SCStreamConfiguration *configuration =
-            [[SCStreamConfiguration alloc] init];
-        configuration.sourceRect = CGRectMake(
-            x - display.frame.origin.x, y - display.frame.origin.y, width, height);
-        CGFloat scale = filter.pointPixelScale;
-        if (!isfinite(scale) || scale <= 0) {
-          scale = 1;
-        }
-        configuration.width = (size_t)llround(width * scale);
-        configuration.height = (size_t)llround(height * scale);
-        configuration.showsCursor = NO;
-        configuration.pixelFormat = kCVPixelFormatType_32BGRA;
-        configuration.colorSpaceName = kCGColorSpaceSRGB;
-        configuration.scalesToFit = NO;
-        configuration.preservesAspectRatio = YES;
-
+      SCStreamConfiguration *configuration = [[SCStreamConfiguration alloc] init];
+      SCContentFilter *filter = etch_capture_filter(
+          content, window_id, CGRectMake(x, y, width, height), configuration, NULL);
+      if (filter != nil) {
         CGImageRef image =
             etch_capture_sck_image_sync(filter, configuration, NULL);
         if (image != NULL) {
@@ -849,90 +863,21 @@ static EtchScrollStreamHandle *etch_scroll_stream_start_modern(
     return NULL;
   }
 
-  CGPoint center = CGPointMake(x + width / 2, y + height / 2);
-  SCWindow *target_window = nil;
-  if (target_window_id != 0) {
-    for (SCWindow *candidate in content.windows) {
-      if (candidate.windowID == (CGWindowID)target_window_id) {
-        target_window = candidate;
-        break;
-      }
-    }
-  }
-  // A target may close between selection and a stream retry. Falling back
-  // to a display filter would capture an unrelated window behind it.
-  if (target_window_id != 0 && target_window == nil) {
-    *error = copy_error(@"The selected window is no longer available");
-    return NULL;
-  }
-  SCDisplay *display = nil;
-  for (SCDisplay *candidate in content.displays) {
-    if (CGRectContainsPoint(candidate.frame, center)) {
-      display = candidate;
-      break;
-    }
-  }
-  if (display == nil) {
-    *error = copy_error(@"No display is available for scroll capture");
-    return NULL;
-  }
-
-  SCContentFilter *filter = nil;
-  CGRect capture_frame = display.frame;
-  if (target_window != nil) {
-    filter = [[SCContentFilter alloc]
-        initWithDisplay:display includingWindows:@[target_window]];
-  } else {
-    NSMutableArray<SCRunningApplication *> *excluded = [NSMutableArray array];
-    pid_t own_pid = NSProcessInfo.processInfo.processIdentifier;
-    for (SCRunningApplication *application in content.applications) {
-      if (application.processID == own_pid) {
-        [excluded addObject:application];
-        break;
-      }
-    }
-    filter = [[SCContentFilter alloc] initWithDisplay:display
-                                excludingApplications:excluded
-                                     exceptingWindows:@[]];
-  }
-
   SCStreamConfiguration *configuration = [[SCStreamConfiguration alloc] init];
-  configuration.sourceRect =
-      CGRectMake(x - capture_frame.origin.x, y - capture_frame.origin.y,
-                 width, height);
-  CGFloat scale = 0;
-  if (@available(macOS 14.0, *)) {
-    scale = filter.pointPixelScale;
+  NSString *failure = nil;
+  SCContentFilter *filter = etch_capture_filter(
+      content, target_window_id, CGRectMake(x, y, width, height), configuration, &failure);
+  if (filter == nil) {
+    *error = copy_error(failure);
+    return NULL;
   }
-  if (!isfinite(scale) || scale <= 0) {
-    for (NSScreen *screen in NSScreen.screens) {
-      NSNumber *number =
-          screen.deviceDescription[@"NSScreenNumber"];
-      if (number.unsignedIntValue == display.displayID) {
-        scale = screen.backingScaleFactor;
-        break;
-      }
-    }
-  }
-  if (!isfinite(scale) || scale <= 0) {
-    scale = 1;
-  }
-  configuration.width = (size_t)llround(width * scale);
-  configuration.height = (size_t)llround(height * scale);
   configuration.minimumFrameInterval = CMTimeMake(
       1, (int32_t)(frames_per_second == 0 ? 30 : MIN(frames_per_second, 60)));
   configuration.queueDepth = 8;
-  // Stream bytes are consumed directly. Request the same color space as
-  // screenshots, even on displays with a custom color profile.
-  configuration.pixelFormat = kCVPixelFormatType_32BGRA;
-  configuration.colorSpaceName = kCGColorSpaceSRGB;
-  configuration.showsCursor = NO;
   if (@available(macOS 15.0, *)) {
     configuration.showMouseClicks = NO;
   }
-  configuration.scalesToFit = NO;
   if (@available(macOS 14.0, *)) {
-    configuration.preservesAspectRatio = YES;
     configuration.streamName = @"Etch scroll capture";
   }
 

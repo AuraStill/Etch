@@ -5,11 +5,19 @@ public final class EditorCanvasView: NSView, NSTextViewDelegate {
     public let image: EtchImage
     public let documentHandle: RustDocument
     public private(set) var document: AnnotationDocument {
-        didSet { hitOrder = nil }
+        didSet {
+            hitOrder = nil
+            imageText.clear()
+            imageText.excluded = document.items.compactMap { $0.kind == .mosaic ? $0.rect?.cgRect : nil }
+        }
     }
     private var hitOrder: [Annotation]?
     public var tool: EtchTool = .select {
-        didSet { window?.invalidateCursorRects(for: self); invalidateCanvas() }
+        didSet {
+            if oldValue != tool { imageText.clear() }
+            window?.invalidateCursorRects(for: self)
+            invalidateCanvas()
+        }
     }
     public var color: EtchColor = .red {
         didSet { invalidateCanvas() }
@@ -53,6 +61,8 @@ public final class EditorCanvasView: NSView, NSTextViewDelegate {
     public var onChange: (() -> Void)?
     public var onError: ((Error) -> Void)?
     public var onCopy: (() -> Void)?
+    let imageText = ImageTextSelection()
+    var onCopyText: ((String) -> Void)?
     public var onSave: (() -> Void)?
     public var onDiscard: (() -> Void)?
     public var onZoomChanged: ((CGFloat) -> Void)?
@@ -110,6 +120,8 @@ public final class EditorCanvasView: NSView, NSTextViewDelegate {
         wantsLayer = true
         addSubview(baseImageView, positioned: .below, relativeTo: nil)
         annotationView.canvas = self
+        imageText.excluded = document.items.compactMap { $0.kind == .mosaic ? $0.rect?.cgRect : nil }
+        imageText.onChange = { [weak self] in self?.annotationView.needsDisplay = true }
         addSubview(annotationView, positioned: .above, relativeTo: baseImageView)
         addTrackingArea(
             NSTrackingArea(
@@ -190,6 +202,7 @@ public final class EditorCanvasView: NSView, NSTextViewDelegate {
             editingID: editingID,
             drawImage: false
         )
+        imageText.draw(in: imageLayout, dirty: dirtyRect)
     }
 
     public override func setFrameSize(_ newSize: NSSize) {
@@ -272,6 +285,7 @@ public final class EditorCanvasView: NSView, NSTextViewDelegate {
             return
         }
         let point = imagePoint(for: event)
+        imageText.clear()
         guard point.x >= 0, point.y >= 0,
               point.x <= CGFloat(document.imageW), point.y <= CGFloat(document.imageH)
         else { return }
@@ -299,6 +313,7 @@ public final class EditorCanvasView: NSView, NSTextViewDelegate {
         switch tool {
         case .select:
             selectedID = hit?.id
+            if hit == nil { imageText.begin(at: point, clicks: event.clickCount) }
             if let hit, let handle = resizeHandle(for: hit, at: point) {
                 dragMode = .resizing(original: hit, handle: handle)
             } else if let hit {
@@ -316,6 +331,7 @@ public final class EditorCanvasView: NSView, NSTextViewDelegate {
 
     public override func mouseDragged(with event: NSEvent) {
         let point = clampedImagePoint(for: event)
+        if imageText.drag(to: point) { return }
         switch dragMode {
         case .drawing(let start):
             if tool == .note || tool == .step,
@@ -363,6 +379,7 @@ public final class EditorCanvasView: NSView, NSTextViewDelegate {
     }
 
     public override func mouseUp(with event: NSEvent) {
+        imageText.end()
         defer {
             dragMode = .none
             preview = nil
@@ -449,6 +466,7 @@ public final class EditorCanvasView: NSView, NSTextViewDelegate {
             return
         }
         if event.keyCode == 53 {
+            if imageText.clear() { return }
             onDiscard?()
             return
         }
@@ -460,8 +478,11 @@ public final class EditorCanvasView: NSView, NSTextViewDelegate {
             case "z":
                 undo()
                 return
+            case "a":
+                selectAll(nil)
+                return
             case "c":
-                onCopy?()
+                copy(nil)
                 return
             case "s":
                 onSave?()
@@ -620,7 +641,27 @@ public final class EditorCanvasView: NSView, NSTextViewDelegate {
     }
 
     @objc public func copy(_ sender: Any?) {
-        onCopy?()
+        let clipboardRevision = NSPasteboard.general.changeCount
+        let handled = imageText.copyIfSelected { [weak self] text in
+            guard let self, NSPasteboard.general.changeCount == clipboardRevision else { return }
+            self.onCopyText?(text)
+        }
+        if !handled { onCopy?() }
+    }
+
+    public override func selectAll(_ sender: Any?) {
+        guard tool == .select, imageText.ready || imageText.recognition != nil else { return }
+        selectedID = nil
+        imageText.selectAll()
+    }
+
+    public override func menu(for event: NSEvent) -> NSMenu? {
+        guard tool == .select, imageText.ready else { return super.menu(for: event) }
+        let point = imagePoint(for: event)
+        guard annotationHitTest(point) == nil else { return nil }
+        if !imageText.hasSelection { imageText.begin(at: point, clicks: 2) }
+        guard imageText.hasSelection else { return nil }
+        return imageText.copyMenu(target: self, copy: #selector(copy(_:)))
     }
 
     @objc public func save(_ sender: Any?) {
@@ -1217,7 +1258,7 @@ public final class EditorCanvasView: NSView, NSTextViewDelegate {
             return
         }
         guard let hit = annotationHitTest(point) else {
-            NSCursor.arrow.set()
+            (imageText.contains(point) ? NSCursor.iBeam : NSCursor.arrow).set()
             return
         }
         if badgeContains(point, item: hit) {

@@ -81,6 +81,7 @@ for _ in range(30):
             count = min(len(earlier), rng.randint(1, 4))
             trace.extend(sorted(rng.sample(earlier, count), reverse=True))
     print(*trace)
+    print(*(offsets[-1 - offsets.index(n)] for n in trace))
 PY
 fi
 
@@ -94,7 +95,10 @@ for mode in docs list bars; do
       --screenshot="$work/$mode-$offset.png" "file://$work/page.html#$mode-$y" \
       >"$work/chrome.log" 2>&1 || { cat "$work/chrome.log" >&2; exit 1; }
   done
-  for scenario in linear rewind burst; do
+  up=(1400 1282 1111 976 859 711 598 415 309 214 96 48 0)
+  middle=(711 598 415 309 214 96 48 0 214 415 598 711 859 1111 1282 1400)
+  opposite=(711 976 1111 1282 1400 1111 859 711 598 309 96 0)
+  for scenario in linear rewind burst up middle opposite; do
     check_replay "$mode" "$scenario" "${(@P)scenario}"
   done
   if [[ -f "$work/traces" ]]; then

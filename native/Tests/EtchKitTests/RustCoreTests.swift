@@ -220,8 +220,12 @@ final class RustCoreTests: XCTestCase {
             return
         }
         XCTAssertEqual(delta, expectedDelta)
+        XCTAssertEqual(ScrollCaptureVisionAlignment.verticalDelta(previous: current, current: previous), -expectedDelta)
         XCTAssertNil(ScrollCaptureVisionAlignment.verticalDelta(previous: current, current: previous, expected: expectedDelta))
 
+        XCTAssertEqual(ScrollCaptureVisionAlignment.verticalDelta(
+            previous: current, current: previous, expected: -expectedDelta
+        ), -expectedDelta)
         let previousImage = try makeImage(from: previous)
         let currentImage = try makeImage(from: current)
         let stitcher = try RustStitcher(image: previousImage)
@@ -230,6 +234,10 @@ final class RustCoreTests: XCTestCase {
         let output = try stitcher.finish()
         XCTAssertEqual(output.width, previousImage.width)
         XCTAssertEqual(output.height, previousImage.height + UInt32(expectedDelta))
+        let reverse = try RustStitcher(image: currentImage)
+        XCTAssertTrue(try reverse.appendWithDelta(previousImage, delta: -expectedDelta))
+        XCTAssertTrue(reverse.extendingUp)
+        XCTAssertEqual(try reverse.finish().rgba, output.rgba)
     }
 
     func testNoScrollWarningIsNotReplacedByGenericMatchingFailure() {
@@ -257,7 +265,7 @@ final class RustCoreTests: XCTestCase {
                 scrollEvents: 35,
                 observedMotionFrames: 46
             ),
-            "检测到页面变化，但未找到足够稳定的重叠区域。请扩大选区高度，或使用自动滚动后重试。"
+            "只截到了起始画面，请扩大选区或慢慢滚动。"
         )
         XCTAssertEqual(
             ScrollCaptureSession.unresolvedMotionWarning(
@@ -275,7 +283,7 @@ final class RustCoreTests: XCTestCase {
                 matchedFrames: 2,
                 resynchronizations: 1
             ),
-            "滚动距离过大，已保留最后能连续拼接的画面。末尾内容可能缺失。"
+            "最后一段未能对齐，部分内容可能缺失。已保留连续的部分。"
         )
     }
 
@@ -495,6 +503,14 @@ final class RustCoreTests: XCTestCase {
         XCTAssertEqual(try stitcher.matchFrame(fastScroll), .unchanged)
         let actual = try stitcher.finish()
         XCTAssertEqual(actual.height, 160)
+        let reverse = try RustStitcher(image: fastScroll)
+        let first = try frame(offset: 0)
+        XCTAssertEqual(try reverse.matchFrame(first), .pending)
+        XCTAssertTrue(reverse.extendingUp)
+        XCTAssertEqual(try reverse.matchFrame(first), .pending)
+        XCTAssertTrue(try reverse.appendWithDelta(first, delta: -60))
+        XCTAssertEqual(try reverse.matchFrame(first), .unchanged)
+        XCTAssertEqual(try reverse.finish().rgba, actual.rgba)
         for row in 0..<Int(actual.height) {
             XCTAssertEqual(actual.rgba[row * 400], UInt8(row))
         }

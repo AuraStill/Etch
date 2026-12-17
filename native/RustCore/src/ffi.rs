@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use crate::{
     domain::{Annotation, AnnotationDocument, AppError, Color},
-    services::{AnnotationService, DownwardStitcher},
+    services::{AnnotationService, ScrollStitcher},
 };
 
 extern "C" {
@@ -48,7 +48,7 @@ pub struct NativeDocument {
 }
 
 pub struct NativeStitcher {
-    stitcher: Mutex<Option<DownwardStitcher>>,
+    stitcher: Mutex<Option<ScrollStitcher>>,
 }
 
 #[repr(C)]
@@ -192,7 +192,7 @@ unsafe fn with_document_lock<T>(
 
 unsafe fn with_stitcher_lock<T>(
     handle: *mut NativeStitcher,
-    body: impl FnOnce(&mut DownwardStitcher) -> Result<T, AppError>,
+    body: impl FnOnce(&mut ScrollStitcher) -> Result<T, AppError>,
 ) -> Result<T, AppError> {
     // SAFETY: Every caller holds a live handle for the duration of the lock.
     unsafe {
@@ -208,7 +208,7 @@ fn finished_error() -> AppError {
 
 unsafe fn with_stitcher_slot<T>(
     handle: *mut NativeStitcher,
-    body: impl FnOnce(&mut Option<DownwardStitcher>) -> Result<T, AppError>,
+    body: impl FnOnce(&mut Option<ScrollStitcher>) -> Result<T, AppError>,
 ) -> Result<T, AppError> {
     // SAFETY: The caller supplies a live handle or a null pointer.
     let stitcher = unsafe { stitcher(handle) }?;
@@ -224,7 +224,7 @@ unsafe fn write_stitcher_output(
     output: *mut EtchNativeBuffer,
     error: *mut *mut c_char,
     panic_message: &str,
-    produce: impl FnOnce(&mut Option<DownwardStitcher>) -> Result<RgbaImage, AppError>,
+    produce: impl FnOnce(&mut Option<ScrollStitcher>) -> Result<RgbaImage, AppError>,
 ) -> i32 {
     if output.is_null() {
         unsafe { write_error(error, "输出指针为空") };
@@ -421,7 +421,7 @@ pub unsafe extern "C" fn etch_core_stitcher_create(
 ) -> *mut NativeStitcher {
     match unsafe { decode_rgba_frame(rgba, length, width, height, "首帧") } {
         Ok(image) => Box::into_raw(Box::new(NativeStitcher {
-            stitcher: Mutex::new(Some(DownwardStitcher::new(image))),
+            stitcher: Mutex::new(Some(ScrollStitcher::new(image))),
         })),
         Err(core_error) => {
             unsafe { write_error(error, error_message(&core_error)) };
@@ -441,18 +441,7 @@ pub unsafe extern "C" fn etch_core_stitcher_push(
 ) -> i32 {
     let result = catch_unwind(AssertUnwindSafe(|| {
         let frame = unsafe { decode_rgba_frame(rgba, length, width, height, "后续帧") }?;
-        unsafe {
-            with_stitcher_lock(handle, |value| {
-                let appended = value.push(frame);
-                Ok(if value.lost_overlap_on_push() {
-                    2
-                } else if value.has_pending_step() {
-                    3
-                } else {
-                    i32::from(appended)
-                })
-            })
-        }
+        unsafe { with_stitcher_lock(handle, |value| Ok(value.match_frame(frame) as i32)) }
     }));
     unsafe { ffi_status(result, error, "Rust 拼接器异常", |value| value) }
 }
@@ -508,14 +497,14 @@ pub unsafe extern "C" fn etch_core_stitcher_append_with_delta(
     length: usize,
     width: u32,
     height: u32,
-    delta: u32,
+    delta: i32,
     error: *mut *mut c_char,
 ) -> i32 {
     let result = catch_unwind(AssertUnwindSafe(|| {
         let frame = unsafe { decode_rgba_frame(rgba, length, width, height, "强制追加帧") }?;
         unsafe {
             with_stitcher_lock(handle, |value| {
-                Ok(i32::from(value.append_with_delta(frame, delta)))
+                Ok(i32::from(value.append_signed(frame, delta)))
             })
         }
     }));
@@ -602,6 +591,16 @@ pub unsafe extern "C" fn etch_core_stitcher_matched_frame_count(
 pub unsafe extern "C" fn etch_core_stitcher_output_height(handle: *mut NativeStitcher) -> u32 {
     catch_unwind(AssertUnwindSafe(|| unsafe {
         with_stitcher_lock(handle, |value| Ok(value.output_height()))
+    }))
+    .ok()
+    .and_then(Result::ok)
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn etch_core_stitcher_extending_up(handle: *mut NativeStitcher) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        with_stitcher_lock(handle, |value| Ok(i32::from(value.extending_up())))
     }))
     .ok()
     .and_then(Result::ok)

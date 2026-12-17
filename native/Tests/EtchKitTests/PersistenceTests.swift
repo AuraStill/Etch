@@ -48,6 +48,34 @@ final class PersistenceTests: XCTestCase {
         XCTAssertEqual(restored.hotkey, Settings().hotkey)
     }
 
+    func testFailedSettingsBackupDoesNotOverwriteSourceOrDeleteExistingDirectory() throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let settings = root.appendingPathComponent("settings.json")
+        let backup = settings.appendingPathExtension("broken")
+        try files.createDirectory(at: backup, withIntermediateDirectories: true)
+        let marker = backup.appendingPathComponent("existing")
+        let malformed = Data("{".utf8)
+        try malformed.write(to: settings)
+        try Data("keep".utf8).write(to: marker)
+        _ = SettingsStore(path: settings)
+        XCTAssertEqual(try Data(contentsOf: settings), malformed)
+        XCTAssertEqual(try Data(contentsOf: marker), Data("keep".utf8))
+    }
+
+    func testHistoryRejectsReplacedImageWithDifferentDimensions() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let history = HistoryStore(directory: root)
+        let original = try XCTUnwrap(RustStitcher.makeImage(data: Data(count: 400), width: 10, height: 10))
+        let entry = try history.add(original)
+        let replacement = try XCTUnwrap(RustStitcher.makeImage(data: Data(count: 400), width: 20, height: 5))
+        try NativeImage.writePNG(replacement, to: entry.imagePath)
+        XCTAssertThrowsError(try history.load(id: entry.id))
+        XCTAssertEqual(history.list().count, 1)
+    }
+
     func testHistoryNeverRemovesUnrelatedFilesFromAnInvalidIndex() throws {
         let files = FileManager.default
         let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)

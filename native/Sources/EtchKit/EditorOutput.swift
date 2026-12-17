@@ -6,12 +6,21 @@ enum EditorOutputAction: Sendable {
     case pin
     case recognizeText
 
+    var failureMessage: String {
+        switch self {
+        case .copy: "无法复制图片，请重试。"
+        case .save: "无法保存截图，请检查保存位置和可用空间。"
+        case .pin: "无法钉图，请重试。"
+        case .recognizeText: "无法识别文字，请重试。"
+        }
+    }
+
     var progressMessage: String {
         switch self {
-        case .copy: "正在准备剪贴板图像…"
+        case .copy: "正在复制…"
         case .save: "正在保存截图…"
-        case .pin: "正在准备钉图…"
-        case .recognizeText: "正在本地识别文字…"
+        case .pin: "正在钉图…"
+        case .recognizeText: "正在识别文字…"
         }
     }
 }

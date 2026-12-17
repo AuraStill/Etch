@@ -48,7 +48,7 @@ enum ScrollCaptureVisionAlignment {
 
         if let expected {
             let compatible = estimates.filter {
-                abs($0 - expected) <= max(20, expected / 5)
+                abs($0 - expected) <= max(20, abs(expected) / 5)
             }
             guard compatible.count >= 2 else { return nil }
             return compatible.sorted()[compatible.count / 2]
@@ -57,7 +57,7 @@ enum ScrollCaptureVisionAlignment {
         let sorted = estimates.sorted()
         let median = sorted[sorted.count / 2]
         let agreeing = estimates.filter {
-            abs($0 - median) <= max(8, Int(Double(median) * 0.1))
+            abs($0 - median) <= max(8, Int(Double(abs(median)) * 0.1))
         }
         guard agreeing.count >= 2 else { return nil }
         return agreeing.sorted()[agreeing.count / 2]
@@ -98,13 +98,13 @@ enum ScrollCaptureVisionAlignment {
         if ProcessInfo.processInfo.environment["ETCH_SCROLL_DEBUG"] == "1" {
             NSLog("Etch Vision translation tx=%f ty=%f", transform.tx, transform.ty)
         }
-        guard vertical.isFinite, horizontal.isFinite, vertical >= 4 else {
+        guard vertical.isFinite, horizontal.isFinite, abs(vertical) >= 4 else {
             return nil
         }
         guard horizontal <= max(8, CGFloat(previous.width) * 0.025) else {
             return nil
         }
-        guard vertical.rounded() <= CGFloat(fullHeight - 16) else { return nil }
+        guard abs(vertical.rounded()) <= CGFloat(fullHeight - 16) else { return nil }
         return Int(vertical.rounded())
     }
 }
