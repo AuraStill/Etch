@@ -17,16 +17,7 @@ final class AppMenus: NSObject, NSMenuDelegate {
         configureMainMenu()
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let button = item.button {
-            // Use the same source image as the home header so the 18pt menu-bar
-            // rendering does not depend on an ICNS representation or crop it.
-            let icon = Bundle.main.url(
-                forResource: "etch-app-mark",
-                withExtension: "png",
-                subdirectory: "ReferenceAssets"
-            ).flatMap(NSImage.init(contentsOf:)) ?? NSApp.applicationIconImage ?? NSImage()
-            icon.size = NSSize(width: 18, height: 18)
-            icon.isTemplate = false
-            button.image = icon
+            button.image = EtchIcon.jellyfish.image(18)
             button.imageScaling = .scaleProportionallyDown
             button.toolTip = "Etch 截图"
         }
@@ -61,43 +52,42 @@ final class AppMenus: NSObject, NSMenuDelegate {
 
     func render(_ menu: NSMenu, state: State) {
         menu.removeAllItems()
-        func status(_ title: String) {
+        func status(_ title: String, _ icon: EtchIcon) {
             let label = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            label.image = icon.image()
             label.isEnabled = false
             menu.addItem(label)
             menu.addItem(.separator())
         }
         switch state {
         case .idle:
-            menu.addItem(item("打开 Etch", .home, "macwindow"))
+            menu.addItem(item("打开 Etch", .home, .jellyfish))
             menu.addItem(.separator())
-            menu.addItem(item("截图", .normal, "viewfinder"))
-            menu.addItem(item("滚动长截图", .scroll, "arrow.up.arrow.down"))
-            menu.addItem(item("延迟 3 秒截图", .delayed, "timer"))
+            menu.addItem(item("截图", .normal, CaptureCommand.area.icon))
+            menu.addItem(item("滚动长截图", .scroll, CaptureCommand.scroll.icon))
+            menu.addItem(item("延迟 3 秒截图", .delayed, CaptureCommand.delay.icon))
             menu.addItem(.separator())
-            menu.addItem(item("设置…", .settings, "gearshape"))
+            menu.addItem(item("设置…", .settings, .settings))
         case .selecting, .countdown:
-            status(state == .countdown ? "正在倒计时…" : "正在选区截图…")
-            menu.addItem(item("取消当前截图", .cancel, "xmark"))
+            status(state == .countdown ? "正在倒计时…" : "正在选区截图…", state == .countdown ? .delay : .area)
+            menu.addItem(item("取消当前截图", .cancel, .close))
         case .scrolling(let automatic):
-            status("● 正在滚动长截图")
-            menu.addItem(item("完成长截图", .finish, "checkmark"))
+            status("正在滚动长截图", .recording)
+            menu.addItem(item("完成长截图", .finish, .check))
             menu.addItem(item(automatic ? "停止自动滚动" : "开启自动滚动", .toggle,
-                              automatic ? "stop.fill" : "play.fill"))
-            menu.addItem(item("取消长截图", .cancel, "xmark"))
-        case .finishing: status("正在整理长截图…")
+                              automatic ? .stop : .play))
+            menu.addItem(item("取消长截图", .cancel, .close))
+        case .finishing: status("正在整理长截图…", .busy)
         }
         if state != .finishing { menu.addItem(.separator()) }
-        menu.addItem(item("完全退出", .quit, "power"))
+        menu.addItem(item("完全退出", .quit, .power))
     }
 
-    private func item(_ title: String, _ command: Command, _ symbol: String? = nil) -> NSMenuItem {
+    private func item(_ title: String, _ command: Command, _ icon: EtchIcon) -> NSMenuItem {
         let item = NSMenuItem(title: title, action: #selector(performCommand(_:)), keyEquivalent: "")
         item.representedObject = command
         item.target = self
-        if let symbol {
-            item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-        }
+        item.image = icon.image()
         return item
     }
 
@@ -111,7 +101,7 @@ final class AppMenus: NSObject, NSMenuDelegate {
         let appMenuItem = NSMenuItem()
         mainMenu.addItem(appMenuItem)
         let appMenu = NSMenu(title: "Etch")
-        let settingsItem = item("设置…", .settings)
+        let settingsItem = item("设置…", .settings, .settings)
         settingsItem.keyEquivalent = ","
         appMenu.addItem(settingsItem)
         appMenu.addItem(.separator())
@@ -120,7 +110,7 @@ final class AppMenus: NSObject, NSMenuDelegate {
             action: #selector(NSApplication.hide(_:)),
             keyEquivalent: "h"
         )
-        let quitItem = item("完全退出 Etch", .quit)
+        let quitItem = item("完全退出 Etch", .quit, .power)
         quitItem.keyEquivalent = "q"
         appMenu.addItem(quitItem)
         appMenuItem.submenu = appMenu

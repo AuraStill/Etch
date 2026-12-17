@@ -59,7 +59,7 @@ flowchart LR
 | --- | --- | --- |
 | 应用编排 | `AppController.swift`、`AppMenus.swift`、`HotKeyManager.swift`、`Persistence.swift` | 菜单栏入口、Carbon 全局快捷键、设置持久化、历史记录上限（3 条）管理与退出前采集会话清理 |
 | 界面基础 | `EtchDesign.swift`、`SwiftUIViews.swift` | 浅色和深色语义色、卡片与浮窗、按钮交互、窗口显示及减少动态效果 |
-| 首页与设置 | `HomeView.swift`、`SettingsView.swift`、`SettingsDraft.swift` | 首页按历史 ID 取消旧加载，设置草稿与持久化共用校验逻辑，保存前允许编辑不完整的色值 |
+| 首页与设置 | `HomeView.swift`、`AbyssScene.swift`、`TerminalConsole.swift`、`SettingsView.swift`、`SettingsDraft.swift` | 首页按历史 ID 取消旧加载，水母画面处理本地预览，命令行展示截图操作。设置草稿与持久化共用校验逻辑 |
 | 采集与长截图 | `CaptureCoordinator.swift`、`ScrollCaptureSession.swift`、`ScrollFrames.swift`、`ScrollCaptureCommitPolicy.swift`、`ScrollCaptureVisionAlignment.swift` | 普通框选截图、60 FPS SCK 帧流消费、帧合并队列、自动滚动闭环与 Vision 恢复对齐 |
 | 悬浮控制 HUD | `ScrollHUDController.swift`、`ScrollHUDLayout.swift`、`ScrollHUDView.swift`、`ScrollPresentation.swift`、`DelayedCaptureController.swift` | 长截图多屏智能避让浮窗（实时预览、自动滚动、黏性告警）与 3 秒倒计时毛玻璃浮窗 |
 | 标注编辑器 | `EditorWindowController.swift`、`EditorToolbar.swift`、`EditorCanvasView.swift`、`AnnotationTextView.swift`、`EditorNotice.swift` | 窗口管理输出，工具栏负责布局和命令，画布处理标注，文字编辑和可穿透的反馈浮层独立维护 |
@@ -71,6 +71,7 @@ flowchart LR
 
 - 菜单栏把 AppKit 动作转换为 `AppMenus.Command`。每次打开菜单时读取倒计时、选区和 `ScrollPresentation.phase`。长图状态进入收尾阶段后，迟到的高度、提示和自动滚动事件均不再刷新界面。
 - 长截图浮窗只保留操作提示、必要告警和按钮。空间充足时显示有界预览，长图局部随新增内容切换到顶部或底部。帧数、像素高度和采集方式留在诊断信息中。
+- 系统应用图标由 `Resources/AppIcon.icns` 提供。菜单栏使用 `EtchIcon.jellyfish` 的单色轮廓，AppKit 按背景着色。其余操作在 AppKit 和 SwiftUI 中共用 `EtchIcon` 的矢量模板，按控件的固定点数缓存，避免动效刷新时反复创建图片。
 - 标注工具和紧凑菜单共享工具顺序、图标、快捷键及当前选择。工具栏按窗口宽度和 OCR 开关决定显示分组。调色菜单和样式弹窗都使用本次编辑的设置快照，保存位置在导出时读取。
 - 编辑器与钉图共用 `ImageTileRenderer`，根据当前窗口的屏幕倍率选取缩略图或原图，再按脏矩形裁切。复制预览独立于常驻钉图，新复制和新截图都取消旧预览及其关闭任务。
 

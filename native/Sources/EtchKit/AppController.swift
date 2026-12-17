@@ -17,6 +17,7 @@ public final class AppController: NSObject {
     private var editorWindowController: EditorWindowController?
     private var settingsWindowController: SettingsWindowController?
     private var restoreHomeAfterCapture = false
+    private var newCaptureID: UUID?
     private var historyImageTask: Task<Void, Never>?
     private let delayedCapture = DelayedCaptureController()
     private let scrollHUD = ScrollHUDController()
@@ -211,7 +212,11 @@ public final class AppController: NSObject {
                 settings: settingsStore,
                 history: historyStore
             )
+            let previousID = historyStore.list().first?.id
             controller.onClose = { [weak self] in
+                if let newest = self?.historyStore.list().first?.id, newest != previousID {
+                    self?.newCaptureID = newest
+                }
                 self?.editorWindowController = nil
                 self?.returnFromCapture()
             }
@@ -244,8 +249,12 @@ public final class AppController: NSObject {
                 } catch {
                     self.presentError(error, fallback: "无法删除这张截图，请重试。")
                 }
-            }
+            },
+            onOpenPreview: { [weak self] image in self?.editFromHome(image) },
+            selectText: settingsStore.settings.ocrEnabled,
+            insertedID: newCaptureID
         )
+        newCaptureID = nil
         let controller = HomeWindowController(homeView: view)
         controller.onClose = { [weak self] in
             self?.historyImageTask?.cancel()
@@ -256,21 +265,21 @@ public final class AppController: NSObject {
 
     private func openHistory(_ id: UUID) {
         guard canStartCapture() else { return }
-        loadHistoryImage(id) { [weak self] image in
-            guard let self else { return }
-            self.restoreHomeAfterCapture = true
-            self.hideHomeForCapture()
-            self.openEditor(CaptureOutput(image: image, warning: nil))
-        }
+        loadHistoryImage(id) { [weak self] image in self?.editFromHome(image) }
+    }
+
+    private func editFromHome(_ image: EtchImage) {
+        guard canStartCapture(), !delayedCapture.isActive else { return }
+        restoreHomeAfterCapture = true
+        hideHomeForCapture()
+        openEditor(CaptureOutput(image: image, warning: nil))
     }
 
     private func pinLatestScreenshot() {
         guard let entry = historyStore.list().first else { return }
         let selectText = settingsStore.settings.ocrEnabled
-        loadHistoryImage(entry.id) { image in
-            let pin = PinWindowController(image: image, selectText: selectText)
-            PinWindowController.retain(pin)
-            pin.show()
+        loadHistoryImage(entry.id) { [weak self] image in
+            self?.homeWindowController?.presentation.showPin(image, id: entry.id, selectText: selectText)
         }
     }
 

@@ -48,7 +48,9 @@ final class OCRResultController: NSWindowController, NSWindowDelegate, NSTextVie
         let copy = NSButton(title: "复制文字", target: self, action: #selector(copyOCRText))
         self.copyButton = copy
         copy.bezelStyle = .rounded
-        copy.bezelColor = .controlAccentColor
+        copy.image = EtchIcon.copy.image(15)
+        copy.imagePosition = .imageLeft
+        copy.bezelColor = EtchDesign.primaryFill
         copy.keyEquivalent = "\r"
         copy.translatesAutoresizingMaskIntoConstraints = false
 
@@ -85,6 +87,7 @@ final class OCRResultController: NSWindowController, NSWindowDelegate, NSTextVie
 
     private func refreshCopyButton() {
         guard let textView else { return }
+        copyButton?.image = EtchIcon.copy.image(15)
         copyButton?.isEnabled = !textView.string.isEmpty
         copyButton?.title = textView.selectedRange().length == 0 ? "复制文字" : "复制所选"
     }
@@ -95,6 +98,7 @@ final class OCRResultController: NSWindowController, NSWindowDelegate, NSTextVie
         let value = range.length > 0 ? (textView.string as NSString).substring(with: range) : textView.string
         do {
             try copyRecognizedText(value)
+            sender.image = EtchIcon.check.image(15)
             sender.title = "已复制"
         } catch {
             let alert = NSAlert()

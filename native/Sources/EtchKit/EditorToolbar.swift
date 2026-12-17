@@ -5,18 +5,18 @@ extension EtchTool {
         .select, .rect, .arrow, .pen, .marker, .text, .note, .step, .mosaic, .highlight,
     ]
 
-    var symbol: String {
+    var icon: EtchIcon {
         switch self {
-        case .select: "cursorarrow"
-        case .note: "text.bubble"
-        case .step: "number.circle"
-        case .rect: "rectangle"
-        case .arrow: "arrow.up.right"
-        case .text: "textformat"
-        case .highlight: "circle.dashed"
-        case .marker: "highlighter"
-        case .mosaic: "square.grid.3x3.fill"
-        case .pen: "pencil"
+        case .select: .select
+        case .rect: .rect
+        case .arrow: .arrow
+        case .pen: .pen
+        case .marker: .marker
+        case .text: .text
+        case .note: .note
+        case .step: .step
+        case .mosaic: .mosaic
+        case .highlight: .highlight
         }
     }
 
@@ -145,7 +145,7 @@ final class EditorToolbar: NSResponder {
         for tool in EtchTool.toolbarOrder {
             let button = makeButton(
                 title: tool.displayName,
-                symbol: tool.symbol,
+                icon: tool.icon,
                 action: #selector(selectTool(_:))
             )
             button.tag = EtchTool.allCases.firstIndex(of: tool) ?? 0
@@ -182,7 +182,7 @@ final class EditorToolbar: NSResponder {
 
         let style = makeButton(
             title: "样式",
-            symbol: "slider.horizontal.3",
+            icon: .sliders,
             action: #selector(showStyle),
             help: "调整样式（颜色 / 不透明度 / 字号线宽）· 右键全部换色"
         )
@@ -200,13 +200,13 @@ final class EditorToolbar: NSResponder {
         let historyRow = makeRow(spacing: 2)
         historyRow.addArrangedSubview(makeButton(
             title: "撤销",
-            symbol: "arrow.uturn.backward",
+            icon: .undo,
             action: #selector(undo),
             help: "撤销（⌘Z）"
         ))
         historyRow.addArrangedSubview(makeButton(
             title: "重做",
-            symbol: "arrow.uturn.forward",
+            icon: .redo,
             action: #selector(redo),
             help: "重做（⇧⌘Z）"
         ))
@@ -217,7 +217,7 @@ final class EditorToolbar: NSResponder {
         let viewportRow = makeRow(spacing: 1)
         viewportRow.addArrangedSubview(makeButton(
             title: "缩小",
-            symbol: "minus.magnifyingglass",
+            icon: .zoomOut,
             action: #selector(zoomOut),
             help: "缩小（⌘− / ⌘滚轮 / 捏合）",
             width: 28
@@ -235,14 +235,14 @@ final class EditorToolbar: NSResponder {
         viewportRow.addArrangedSubview(zoom)
         viewportRow.addArrangedSubview(makeButton(
             title: "放大",
-            symbol: "plus.magnifyingglass",
+            icon: .zoomIn,
             action: #selector(zoomIn),
             help: "放大（⌘+ / ⌘滚轮 / 捏合）",
             width: 28
         ))
         viewportRow.addArrangedSubview(makeButton(
             title: "适应窗口",
-            symbol: "arrow.down.right.and.arrow.up.left",
+            icon: .fit,
             action: #selector(zoomToFit),
             help: "适应窗口（⌘0）",
             width: 28
@@ -258,21 +258,21 @@ final class EditorToolbar: NSResponder {
         let outputRow = makeRow(spacing: 5)
         outputRow.addArrangedSubview(makeButton(
             title: "钉图",
-            symbol: "pin",
+            icon: .pin,
             action: #selector(pinImage),
             help: "钉在屏幕上"
         ))
         if preferences.ocrEnabled {
             outputRow.addArrangedSubview(makeButton(
                 title: "识别文字",
-                symbol: "text.viewfinder",
+                icon: .ocr,
                 action: #selector(recognizeText),
                 help: "识别全部文字，也可在图上直接拖选"
             ))
         }
         let copy = makeButton(
             title: "复制",
-            symbol: "doc.on.doc",
+            icon: .copy,
             action: #selector(copyImage),
             help: "复制到剪贴板（⌘C）",
             showsTitle: true,
@@ -282,14 +282,14 @@ final class EditorToolbar: NSResponder {
 
         outputRow.addArrangedSubview(makeButton(
             title: "保存",
-            symbol: "square.and.arrow.down",
+            icon: .save,
             action: #selector(saveImage),
             help: "保存为 PNG（⌘S）",
             showsTitle: true
         ))
         let discard = makeButton(
             title: "丢弃",
-            symbol: "xmark",
+            icon: .close,
             action: #selector(discard),
             help: "丢弃并关闭（Esc）",
             width: 28
@@ -323,7 +323,7 @@ final class EditorToolbar: NSResponder {
 
     private func makeButton(
         title: String,
-        symbol: String,
+        icon: EtchIcon,
         action: Selector,
         help: String? = nil,
         showsTitle: Bool = false,
@@ -331,10 +331,7 @@ final class EditorToolbar: NSResponder {
         width: CGFloat? = nil
     ) -> EtchActionButton {
         let button = EtchActionButton(
-            image: NSImage(
-                systemSymbolName: symbol,
-                accessibilityDescription: title
-            )?.withSymbolConfiguration(.init(pointSize: showsTitle ? 12 : 14, weight: .medium)) ?? NSImage(),
+            image: icon.image(showsTitle ? 15 : 19),
             target: self,
             action: action
         )
@@ -402,15 +399,15 @@ final class EditorToolbar: NSResponder {
         let menu = NSMenu()
         menu.autoenablesItems = false
         menu.addItem(withTitle: "工具", action: nil, keyEquivalent: "")
-        func item(_ title: String, _ action: Selector) -> NSMenuItem {
+        func item(_ title: String, _ action: Selector, _ icon: EtchIcon? = nil) -> NSMenuItem {
             let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
             item.target = self
+            item.image = icon?.image()
             return item
         }
         for tool in EtchTool.toolbarOrder {
-            let entry = item(tool.displayName, #selector(selectCompactTool(_:)))
+            let entry = item(tool.displayName, #selector(selectCompactTool(_:)), tool.icon)
             entry.tag = EtchTool.allCases.firstIndex(of: tool) ?? 0
-            entry.image = NSImage(systemSymbolName: tool.symbol, accessibilityDescription: nil)
             entry.toolTip = tool.help
             compactToolItems[tool] = entry
             menu.addItem(entry)
@@ -427,16 +424,16 @@ final class EditorToolbar: NSResponder {
         colorMenu.submenu = colors
         compactColors = colorMenu
         menu.addItem(colorMenu)
-        let style = item("标注样式…", #selector(showStyle))
+        let style = item("标注样式…", #selector(showStyle), .sliders)
         styleMenuItem = style
         menu.addItem(style)
         menu.addItem(item("全部换色", #selector(changeAllColors)))
         menu.addItem(.separator())
-        menu.addItem(item("撤销", #selector(undo)))
-        menu.addItem(item("重做", #selector(redo)))
-        menu.addItem(item("放大", #selector(zoomIn)))
-        menu.addItem(item("缩小", #selector(zoomOut)))
-        menu.addItem(item("适应窗口", #selector(zoomToFit)))
+        menu.addItem(item("撤销", #selector(undo), .undo))
+        menu.addItem(item("重做", #selector(redo), .redo))
+        menu.addItem(item("放大", #selector(zoomIn), .zoomIn))
+        menu.addItem(item("缩小", #selector(zoomOut), .zoomOut))
+        menu.addItem(item("适应窗口", #selector(zoomToFit), .fit))
         popup.menu = menu
         popup.selectItem(at: 0)
         return popup
@@ -520,7 +517,7 @@ final class EditorToolbar: NSResponder {
         let title = hasTools ? "更多" : canvas.tool.displayName
         guard first.title != title else { return }
         first.title = title
-        first.image = hasTools ? nil : NSImage(systemSymbolName: canvas.tool.symbol, accessibilityDescription: nil)
+        first.image = hasTools ? nil : canvas.tool.icon.image()
         compactToolsButton?.setAccessibilityValue(title)
     }
 

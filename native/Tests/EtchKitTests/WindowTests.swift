@@ -747,7 +747,8 @@ final class WindowTests: AppKitTestCase {
 
         menus.render(menu, state: .scrolling(automatic: false))
         let activeTitles = menu.items.map(\.title)
-        XCTAssertTrue(activeTitles.contains("● 正在滚动长截图"))
+        XCTAssertTrue(activeTitles.contains("正在滚动长截图"))
+        XCTAssertTrue(menu.item(withTitle: "正在滚动长截图")?.image?.isTemplate == true)
         XCTAssertTrue(activeTitles.contains("完成长截图"))
         XCTAssertTrue(activeTitles.contains("开启自动滚动"))
         XCTAssertTrue(activeTitles.contains("取消长截图"))

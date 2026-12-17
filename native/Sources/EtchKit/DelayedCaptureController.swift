@@ -22,6 +22,7 @@ final class DelayedCaptureController: NSObject {
             defer: false
         )
         panel.level = .floating
+        panel.appearance = NSAppearance(named: .darkAqua)
         panel.backgroundColor = .clear
         panel.isOpaque = false
         panel.hasShadow = true
@@ -30,20 +31,21 @@ final class DelayedCaptureController: NSObject {
         panel.isReleasedWhenClosed = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
-        let root = EtchPanelView(frame: NSRect(x: 0, y: 0, width: 214, height: 54))
+        // The home window is hidden during the countdown so the user can prepare a menu.
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 214, height: 54))
+        root.wantsLayer = true
+        root.layer?.backgroundColor = NSColor(Abyss.black).withAlphaComponent(0.96).cgColor
+        root.layer?.cornerRadius = 14
+        root.layer?.borderColor = NSColor(Abyss.mint).withAlphaComponent(0.35).cgColor
+        root.layer?.borderWidth = 1
 
         let badge = NSTextField(labelWithString: "\(remainingSeconds)")
-        badge.font = .monospacedDigitSystemFont(ofSize: 15, weight: .bold)
-        badge.textColor = .white
+        badge.font = .monospacedSystemFont(ofSize: 22, weight: .bold)
+        badge.textColor = NSColor(Abyss.mint)
         badge.alignment = .center
-        let circle = NSView(frame: NSRect(x: 12, y: 13, width: 28, height: 28))
-        circle.wantsLayer = true
-        circle.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
-        circle.layer?.cornerRadius = 14
         let height = ceil(badge.intrinsicContentSize.height)
-        badge.frame = NSRect(x: 0, y: floor((28 - height) / 2), width: 28, height: height)
-        circle.addSubview(badge)
-        root.addSubview(circle)
+        badge.frame = NSRect(x: 12, y: floor((54 - height) / 2), width: 28, height: height)
+        root.addSubview(badge)
 
         let label = NSTextField(labelWithString: "秒后开始截图")
         label.textColor = .labelColor

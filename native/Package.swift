@@ -52,6 +52,7 @@ let package = Package(
             name: "EtchKit",
             dependencies: ["CEtchCore", "CEtchNativeSupport", "EtchText"],
             path: "Sources/EtchKit",
+            resources: [.copy("Abyss")],
             swiftSettings: [.unsafeFlags(["-warnings-as-errors"])],
             linkerSettings: rustLinkFlags
         ),

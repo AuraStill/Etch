@@ -454,7 +454,10 @@ final class P2WorkflowTests: AppKitTestCase {
         let popup = try XCTUnwrap(subviews(window.contentView).compactMap { $0 as? NSPopUpButton }.first { $0.pullsDown })
         XCTAssertTrue(popup.isHiddenOrHasHiddenAncestor)
         let copy = try button(in: controller, label: "复制")
-        XCTAssertEqual(copy.bezelColor, .controlAccentColor)
+        XCTAssertEqual((copy as? EtchActionButton)?.style, .primary)
+        XCTAssertEqual(copy.bezelColor, EtchDesign.primaryFill)
+        XCTAssertEqual(copy.contentTintColor, .white)
+        XCTAssertTrue(copy.image?.isTemplate == true)
         XCTAssertFalse(copy.isHiddenOrHasHiddenAncestor)
     }
 

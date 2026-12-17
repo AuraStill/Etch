@@ -20,7 +20,7 @@ public struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 16) {
                     Text("Etch 设置").font(.system(size: 21, weight: .bold, design: .rounded))
                     VStack(spacing: 0) {
-                        row("keyboard", "截图快捷键") {
+                        row(.keyboard, "截图快捷键") {
                             TextField("例如 Alt+Space", text: $draft.value.hotkey)
                                 .textFieldStyle(.roundedBorder)
                                 .frame(width: 168)
@@ -32,14 +32,14 @@ public struct SettingsView: View {
                                 .background(Color.primary.opacity(0.065), in: RoundedRectangle(cornerRadius: 6))
                         }
                         Divider()
-                        row("folder", "保存位置") {
+                        row(.folder, "保存位置") {
                             Text((draft.value.downloadDir as NSString).abbreviatingWithTildeInPath)
                                 .lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
                                 .help(draft.value.downloadDir)
                             Button("更改…", action: chooseDirectory)
                         }
                         Divider()
-                        row("text.viewfinder", "本地文字识别", detail: "在截图和钉图上拖选中英文，按 ⌘C 复制") {
+                        row(.ocr, "本地文字识别", detail: "在截图和钉图上拖选中英文，按 ⌘C 复制") {
                             Toggle("启用本地文字识别", isOn: $draft.value.ocrEnabled)
                                 .toggleStyle(.switch).labelsHidden().controlSize(.small)
                         }
@@ -74,10 +74,10 @@ public struct SettingsView: View {
         .onChange(of: draft) { _ in saveError = nil }
     }
 
-    private func row<Content: View>(_ icon: String, _ title: String, detail: String? = nil,
+    private func row<Content: View>(_ icon: EtchIcon, _ title: String, detail: String? = nil,
                                     @ViewBuilder trailing: () -> Content) -> some View {
         HStack(spacing: 10) {
-            Image(systemName: icon).foregroundStyle(.secondary).frame(width: 19)
+            icon.view(19).foregroundStyle(Color(nsColor: EtchDesign.accent))
             VStack(alignment: .leading, spacing: 3) {
                 Text(title).font(.body.weight(.medium))
                 if let detail { Text(detail).font(.caption).foregroundStyle(.secondary) }
@@ -124,7 +124,7 @@ public struct SettingsView: View {
     }
 
     private func errorLabel(_ text: String) -> some View {
-        Label(text, systemImage: "exclamationmark.circle")
+        Label { Text(text) } icon: { EtchIcon.warning.view(14) }
             .font(.caption).foregroundStyle(.red).lineLimit(2).help(text)
     }
 

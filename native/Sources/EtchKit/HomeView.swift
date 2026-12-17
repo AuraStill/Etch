@@ -39,6 +39,62 @@ final class RecentCaptures: ObservableObject {
     }
 }
 
+@MainActor
+final class HomePresentation: ObservableObject {
+    @Published var active = false
+    @Published private(set) var pinnedID: UUID?
+    private weak var pin: PinWindowController?
+
+    func showPin(_ image: EtchImage, id: UUID, selectText: Bool) {
+        let panel = PinWindowController(image: image, selectText: selectText)
+        panel.onClose = { [weak self, weak panel] in
+            guard let self, self.pin === panel else { return }
+            self.pinnedID = nil
+            self.pin = nil
+        }
+        pin = panel
+        pinnedID = id
+        PinWindowController.retain(panel)
+        panel.show()
+    }
+
+    func unpin() {
+        pin?.close()
+    }
+}
+
+/// A crop of the illustration is a preview, never an insertion in the three-file archive.
+struct HomePreview: Identifiable {
+    let id = UUID()
+    let date = Date()
+    let image: EtchImage
+}
+
+struct HomeLayout {
+    let width: CGFloat
+    let height: CGFloat
+    init(width: CGFloat, height: CGFloat) {
+        self.width = min(width, 900)
+        self.height = min(height, 628, max(410, self.width * 0.82))
+    }
+    var inset: CGFloat { min(30, width * 0.0385) }
+    var gap: CGFloat { min(16, width * 0.0185) }
+    var albumChrome: CGFloat { 38 + 5 + 20 }
+    var thumbnail: CGSize {
+        let w = (width - 2 * (inset + gap)) / 3
+        // Keep the three commands reachable in a wide, short window.
+        return CGSize(width: w, height: min(w / 2.07, height * 0.21, height - albumChrome - 276))
+    }
+    var stage: CGFloat { height - thumbnail.height - albumChrome }
+    var panelWidth: CGFloat { max(192, width * 0.35) }
+    var seaWidth: CGFloat { min(width * 0.68, stage * 1.55) }
+    var buttonHeight: CGFloat { min(50, max(34, stage * 0.125)) }
+    var flightOrigin: CGSize {
+        CGSize(width: width - seaWidth * 0.44 - inset - thumbnail.width / 2,
+               height: -stage * 0.52 - 43 - thumbnail.height / 2)
+    }
+}
+
 public struct HomeView: View {
     private let history: HistoryStore
     private let captureHotKey: String
@@ -49,8 +105,22 @@ public struct HomeView: View {
     private let onSettings: () -> Void
     private let onOpenHistory: (UUID) -> Void
     private let onDeleteHistory: (UUID) -> Void
+    private let onOpenPreview: ((EtchImage) -> Void)?
+    private let selectText: Bool
+    @ObservedObject var presentation = HomePresentation()
     @StateObject private var recent: RecentCaptures
     @State private var deletion: HistoryEntry?
+    @State private var preview: HomePreview?
+    @State private var insertion: UUID?
+    @State private var hovered: CaptureCommand?
+    @State private var focused: CaptureCommand?
+    @State private var selection: CGRect?
+    @State private var preferences = false
+    @State private var completed = false
+    @State private var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage("home.abyss.motion") private var motion: Bool?
+    @AppStorage("home.abyss.scanlines") private var scanLines = true
 
     public init(
         history: HistoryStore,
@@ -61,7 +131,10 @@ public struct HomeView: View {
         onPinLatest: @escaping () -> Void,
         onSettings: @escaping () -> Void,
         onOpenHistory: @escaping (UUID) -> Void,
-        onDeleteHistory: @escaping (UUID) -> Void
+        onDeleteHistory: @escaping (UUID) -> Void,
+        onOpenPreview: ((EtchImage) -> Void)? = nil,
+        selectText: Bool = false,
+        insertedID: UUID? = nil
     ) {
         self.history = history
         self.captureHotKey = captureHotKey
@@ -72,37 +145,48 @@ public struct HomeView: View {
         self.onSettings = onSettings
         self.onOpenHistory = onOpenHistory
         self.onDeleteHistory = onDeleteHistory
+        self.onOpenPreview = onOpenPreview
+        self.selectText = selectText
         _recent = StateObject(wrappedValue: RecentCaptures(history))
+        _insertion = State(initialValue: insertedID)
     }
 
+    private var wantsMotion: Bool { motion ?? !reduceMotion }
+    private var animated: Bool { wantsMotion && !lowPower && presentation.active }
+    private var mode: CaptureCommand? { hovered ?? focused }
+    private var latest: UUID? { preview?.id ?? recent.entries.first?.id }
+    private var pinned: Bool { latest != nil && latest == presentation.pinnedID }
+
     public var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                header
-                VStack(spacing: EtchDesign.gap) {
-                    CaptureButton(hotkey: captureHotKey, action: onCapture)
-                    HStack(spacing: EtchDesign.gap) {
-                        CaptureOption(title: "滚动长截图", detail: "上下滚动网页或文档", symbol: "arrow.up.arrow.down",
-                                      tint: .teal, action: onScrollCapture)
-                        CaptureOption(title: "延迟 3 秒截图", detail: "留出时间展开菜单", symbol: "timer",
-                                      tint: .orange, action: onDelayedCapture)
-                    }
-                }
-                historySection
+        GeometryReader { proxy in
+            let layout = HomeLayout(width: proxy.size.width, height: proxy.size.height)
+            VStack(spacing: 0) {
+                stage(layout)
+                album(layout)
             }
-            .frame(maxWidth: 900)
-            .padding(.horizontal, EtchDesign.inset)
-            .padding(.top, 10)
-            .padding(.bottom, 20)
-            .frame(maxWidth: .infinity)
+            .frame(width: layout.width, height: layout.height)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .overlay(alignment: .topTrailing) { settingsButton }
         }
-        .frame(minWidth: 480, idealWidth: 708, minHeight: 360, idealHeight: 510)
-        .background(Color(nsColor: EtchDesign.workspace).ignoresSafeArea())
+        .frame(minWidth: 480, idealWidth: 708, minHeight: 410, idealHeight: 510)
+        .background(Abyss.black)
+        .ignoresSafeArea()
+        .preferredColorScheme(.dark)
         .onAppear { recent.refresh() }
+        .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)) { _ in
+            lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+        }
         .onReceive(NotificationCenter.default.publisher(for: .etchHistoryChanged)) { note in
             if note.object as? HistoryStore === history { recent.refresh() }
         }
         .task(id: recent.entries.map(\.id)) { await recent.loadPreviews() }
+        .task(id: insertion) {
+            guard let insertion, insertion == latest else { completed = false; return }
+            completed = true
+            do { try await Task.sleep(for: .milliseconds(1200)) } catch { return }
+            completed = false
+            self.insertion = nil
+        }
         .alert("删除这张历史截图？", isPresented: Binding(
             get: { deletion != nil }, set: { if !$0 { deletion = nil } }
         ), presenting: deletion) { entry in
@@ -113,235 +197,235 @@ public struct HomeView: View {
         }
     }
 
-    private var header: some View {
+    private var settingsButton: some View {
         HStack(spacing: 9) {
-            Image(nsImage: NSApp.applicationIconImage)
-                .resizable().frame(width: 36, height: 36).accessibilityHidden(true)
-            Text("Etch").font(.system(size: 23, weight: .bold, design: .rounded))
             if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
-                Text(version).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                Text("v" + version).font(.system(size: 11, design: .monospaced)).foregroundStyle(Abyss.dim)
             }
-            Spacer()
-            Button(action: onSettings) {
-                Label("设置", systemImage: "gearshape")
-                    .font(.system(size: 13, weight: .medium))
-                    .padding(.horizontal, 10).frame(height: 30)
+            Button {
+                preferences.toggle()
+            } label: {
+                EtchIcon.settings.view(19).foregroundStyle(Abyss.pale)
+                    .frame(width: 30, height: 30).contentShape(Rectangle())
             }
-            .buttonStyle(.borderless)
-            .help("设置（⌘,）")
+            .buttonStyle(.plain)
+            .accessibilityLabel("设置")
+            .help("外观与设置（⌘,）")
+            .popover(isPresented: $preferences, arrowEdge: .bottom) {
+                VStack(alignment: .leading, spacing: 13) {
+                    Text("外观设置").font(.headline)
+                    Toggle("水母与命令动效", isOn: Binding(
+                        get: { wantsMotion }, set: { motion = $0 }
+                    ))
+                    Toggle("扫描线", isOn: $scanLines)
+                    if lowPower && wantsMotion {
+                        Text("低电量模式已暂停动效").font(.caption).foregroundStyle(Abyss.dim)
+                    }
+                    if motion != nil {
+                        Button("恢复跟随系统", action: { motion = nil }).buttonStyle(.link)
+                    }
+                    Divider()
+                    Button {
+                        preferences = false
+                        onSettings()
+                    } label: {
+                        HStack { Text("全部设置…"); Spacer(); Text("⌘,").foregroundStyle(Abyss.dim) }
+                            .contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+                }
+                .toggleStyle(.switch).controlSize(.small).tint(Abyss.mint)
+                .padding(18).frame(width: 218)
+            }
+        }
+        .padding(.trailing, 14).padding(.top, 7)
+    }
+
+    private func stage(_ layout: HomeLayout) -> some View {
+        ZStack(alignment: .trailing) {
+            AbyssScene(mode: mode, animated: animated, scanLines: scanLines, captured: { image in
+                let sample = HomePreview(image: image)
+                preview = sample
+                insertion = sample.id
+            }, selection: $selection)
+            .frame(width: layout.seaWidth)
+            .overlay(alignment: .bottom) {
+                if completed {
+                    Label { Text(preview == nil ? "已添加到最近截图" : "已生成临时预览") } icon: { EtchIcon.check.view(14) }
+                        .font(.system(size: 12, weight: .medium))
+                        .padding(.horizontal, 12).padding(.vertical, 7)
+                        .foregroundStyle(Abyss.pale).background(Abyss.black.opacity(0.91), in: Capsule())
+                        .overlay(Capsule().strokeBorder(Abyss.mint.opacity(0.35)))
+                        .padding(.bottom, 32).allowsHitTesting(false)
+                }
+            }
+            .animation(animated ? .easeOut(duration: 0.2) : nil, value: completed)
+
+            VStack(alignment: .leading, spacing: 0) {
+                if let mark = Abyss.mark {
+                    Image(decorative: mark, scale: 1).resizable().interpolation(.high)
+                        .frame(width: layout.stage * 0.48, height: layout.stage * 0.122)
+                        .shadow(color: Abyss.mint.opacity(0.24), radius: 6)
+                        .accessibilityLabel("Etch")
+                }
+                Spacer(minLength: 3)
+                TerminalConsole(mode: mode, animated: animated, selection: selection, completed: completed)
+                    .frame(height: min(80, layout.stage * 0.209))
+                Spacer(minLength: 4)
+                VStack(spacing: layout.stage < 310 ? 6 : 8) {
+                    command(.area, key: HotKeyManager.displayName(captureHotKey), action: onCapture)
+                        .frame(height: layout.buttonHeight + 5)
+                    command(.scroll, key: "S", action: onScrollCapture).frame(height: layout.buttonHeight)
+                    command(.delay, key: "D", action: onDelayedCapture).frame(height: layout.buttonHeight)
+                }
+            }
+            .frame(width: layout.panelWidth)
+            .padding(.leading, layout.inset)
+            .padding(.top, max(40, layout.stage * 0.132)).padding(.bottom, layout.stage * 0.048)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(height: layout.stage)
+    }
+
+    private func command(_ command: CaptureCommand, key: String, action: @escaping () -> Void) -> some View {
+        CommandButton(mode: command, shortcut: key, highlighted: mode == command,
+                      animated: animated, action: action) { enabled in
+            if enabled { focused = command } else if focused == command { focused = nil }
+        }
+        .onHover { over in
+            if over { hovered = command } else if hovered == command { hovered = nil }
         }
     }
 
-    private var historySection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Text("最近截图").font(.system(size: EtchDesign.heading, weight: .semibold))
-                Text("\(recent.entries.count) / \(HistoryStore.limit)")
-                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+    private func album(_ layout: HomeLayout) -> some View {
+        VStack(spacing: 5) {
+            HStack(spacing: 10) {
+                Text("最近截图").font(.system(size: 15, weight: .semibold))
+                HStack(spacing: 3) {
+                    ForEach(0..<HistoryStore.limit, id: \.self) { slot in
+                        Rectangle().fill(Abyss.mint.opacity(slot < recent.entries.count + (preview == nil ? 0 : 1) ? 1 : 0.22))
+                            .frame(width: 4, height: 11).rotationEffect(.degrees(14))
+                    }
+                }.accessibilityHidden(true)
                 Spacer()
-                Button(action: onPinLatest) {
-                    Label("钉住最新截图", systemImage: "pin")
-                        .font(.system(size: EtchDesign.caption, weight: .medium))
+                Button {
+                    if pinned { presentation.unpin() }
+                    else if let preview {
+                        presentation.showPin(preview.image, id: preview.id, selectText: selectText)
+                    } else { onPinLatest() }
+                } label: {
+                    Label { Text(pinned ? "取消钉图" : "钉住最新截图") } icon: {
+                        (pinned ? EtchIcon.unpin : .pin).view(16)
+                    }
+                        .font(.system(size: 12, weight: .medium)).frame(height: 32)
                 }
-                .buttonStyle(.borderless)
-                .disabled(recent.entries.isEmpty)
+                .buttonStyle(.plain).foregroundStyle(pinned ? Abyss.mint : Abyss.dim)
+                .disabled(latest == nil)
                 .help("让最新截图始终显示在其他窗口上方")
             }
-            .frame(height: 26)
-            if recent.entries.isEmpty {
-                VStack(spacing: 8) {
-                    Image(systemName: "photo.on.rectangle.angled")
-                        .font(.system(size: 25, weight: .light))
-                    Text("复制、保存或钉图后，可以在这里重新编辑最近三张截图。")
-                        .font(.callout)
+            .frame(height: 38)
+            if latest == nil {
+                VStack(spacing: 7) {
+                    EtchIcon.history.view(25).foregroundStyle(Abyss.pale)
+                    Text("最近三张截图会显示在这里").font(.system(size: 13))
                 }
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity).frame(height: 145)
-                .etchSurface()
+                .foregroundStyle(Abyss.dim).frame(maxWidth: .infinity)
+                .frame(height: layout.thumbnail.height)
+                .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Abyss.mint.opacity(0.21),
+                    style: StrokeStyle(lineWidth: 1, dash: [4, 4])))
             } else {
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: EtchDesign.gap),
-                                         count: HistoryStore.limit)) {
-                    ForEach(recent.entries) { entry in
-                        HistoryCard(entry: entry, thumbnail: recent.thumbnails[entry.id],
-                                    unavailable: recent.unavailable.contains(entry.id),
-                                    open: { onOpenHistory(entry.id) }, delete: { deletion = entry })
+                HStack(spacing: layout.gap) {
+                    if let preview {
+                        AlbumTile(date: preview.date, thumbnail: Image(decorative: preview.image.cgImage, scale: 1), animated: animated,
+                                  temporary: true, open: { onOpenPreview?(preview.image) },
+                                  remove: { self.preview = nil; insertion = nil })
+                            .frame(width: layout.thumbnail.width, height: layout.thumbnail.height)
+                            .modifier(Arrival(origin: layout.flightOrigin, play: animated && preview.id == insertion))
+                            .id(preview.id).zIndex(1)
+                    }
+                    ForEach(recent.entries.prefix(HistoryStore.limit - (preview == nil ? 0 : 1))) { entry in
+                        let thumbnail = recent.thumbnails[entry.id]
+                        AlbumTile(date: Date(timeIntervalSince1970: Double(entry.createdAt) / 1000),
+                                  thumbnail: thumbnail.map { Image(nsImage: $0) }, animated: animated, temporary: false,
+                                  open: { onOpenHistory(entry.id) }, remove: { deletion = entry })
+                            .frame(width: layout.thumbnail.width, height: layout.thumbnail.height)
+                            .modifier(Arrival(origin: layout.flightOrigin,
+                                play: animated && entry.id == insertion && thumbnail != nil))
+                            .help("重新编辑  \(entry.width) × \(entry.height)")
                     }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
+        .padding(.horizontal, layout.inset).padding(.bottom, 20)
     }
 }
 
-private struct CaptureButton: View {
-    let hotkey: String
-    let action: () -> Void
-    @State private var hovering = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+private struct Arrival: ViewModifier {
+    let origin: CGSize
+    let play: Bool
+    @State private var flying = false
 
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 14) {
-                Image(systemName: "viewfinder")
-                    .font(.system(size: 30, weight: .medium))
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 10) {
-                        Text("框选截图").font(.system(size: 20, weight: .semibold))
-                        Text(HotKeyManager.displayName(hotkey))
-                            .font(.system(size: 12, weight: .semibold))
-                            .padding(.horizontal, 8).padding(.vertical, 4)
-                            .background(.white.opacity(0.16), in: RoundedRectangle(cornerRadius: 6))
-                    }
-                    Text("拖动选择区域，再标注或导出")
-                        .font(.system(size: 13)).foregroundStyle(.white.opacity(0.86))
-                }
-                .lineLimit(1).layoutPriority(1)
-                Spacer(minLength: 0)
-                SelectionIllustration(hovering: hovering && !reduceMotion)
-                    .frame(maxWidth: 190).accessibilityHidden(true)
+    func body(content: Content) -> some View {
+        content
+            .scaleEffect(flying ? 0.87 : 1)
+            .opacity(flying ? 0.28 : 1)
+            .offset(flying ? origin : .zero)
+            .task(id: play) {
+                guard play else { flying = false; return }
+                flying = true
+                do { try await Task.sleep(for: .milliseconds(16)) } catch { return }
+                withAnimation(.timingCurve(0.19, 0.84, 0.23, 1, duration: 0.51)) { flying = false }
             }
-            .padding(.horizontal, 24)
-            .foregroundStyle(.white)
-            .frame(maxWidth: .infinity).frame(height: 106)
-            .background(LinearGradient(colors: [Color(red: 0.07, green: 0.20, blue: 0.24),
-                                                Color(red: 0.05, green: 0.38, blue: 0.4)],
-                                       startPoint: .leading, endPoint: .trailing))
-            .clipShape(RoundedRectangle(cornerRadius: EtchDesign.panelRadius, style: .continuous))
-            .brightness(hovering ? 0.035 : 0)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(EtchCardStyle())
-        .onHover { hovering = $0 }
-        .animation(reduceMotion ? nil : .easeOut(duration: EtchDesign.transition), value: hovering)
-        .accessibilityLabel("框选截图")
-        .accessibilityHint(HotKeyManager.displayName(hotkey))
-        .keyboardShortcut(.return, modifiers: [])
     }
 }
 
-/// A small vector scene that demonstrates dragging a region. No image decoding on launch.
-private struct SelectionIllustration: View {
-    let hovering: Bool
-
-    var body: some View {
-        ZStack {
-            Canvas { context, size in
-                let w = size.width, h = size.height
-                for x in stride(from: CGFloat(5), to: w, by: 12) {
-                    for y in stride(from: CGFloat(5), to: h, by: 12) {
-                        context.fill(Path(ellipseIn: CGRect(x: x, y: y, width: 1.5, height: 1.5)),
-                                     with: .color(.white.opacity(0.19)))
-                    }
-                }
-                let box = CGRect(x: w * 0.18, y: 20, width: w * 0.64, height: h - 40)
-                context.fill(Path(box), with: .color(.mint.opacity(0.18)))
-                context.fill(Path(ellipseIn: CGRect(x: box.midX + 5, y: 30, width: 17, height: 17)),
-                             with: .color(Color(red: 1, green: 0.85, blue: 0.57)))
-                for (peak, base, opacity) in [(0.3, 63.0, 0.42), (0.8, 75.0, 0.78)] {
-                    var path = Path()
-                    path.move(to: CGPoint(x: box.minX, y: base))
-                    path.addCurve(to: CGPoint(x: box.maxX, y: base - 4),
-                                  control1: CGPoint(x: box.minX + box.width * peak, y: base - 44),
-                                  control2: CGPoint(x: box.midX, y: base + 22))
-                    path.addLine(to: CGPoint(x: box.maxX, y: box.maxY))
-                    path.addLine(to: CGPoint(x: box.minX, y: box.maxY))
-                    context.fill(path, with: .color(.mint.opacity(opacity)))
-                }
-                context.stroke(Path(box), with: .color(.white.opacity(0.88)), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
-                for x in [box.minX, box.maxX] {
-                    for y in [box.minY, box.maxY] {
-                        context.fill(Path(roundedRect: CGRect(x: x - 3, y: y - 3, width: 6, height: 6), cornerRadius: 1),
-                                     with: .color(.white))
-                    }
-                }
-            }
-            GeometryReader { proxy in
-                Image(systemName: "cursorarrow")
-                    .font(.system(size: 21, weight: .medium))
-                    .shadow(color: .black.opacity(0.4), radius: 2, y: 1)
-                    .position(x: proxy.size.width * 0.82 + (hovering ? 2 : 9), y: hovering ? 84 : 91)
-            }
-        }
-    }
-}
-
-private struct CaptureOption: View {
-    let title: String
-    let detail: String
-    let symbol: String
-    let tint: Color
-    let action: () -> Void
-    @State private var hovering = false
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 11) {
-                Image(systemName: symbol)
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(tint)
-                    .frame(width: 36, height: 36)
-                    .background(tint.opacity(0.13), in: RoundedRectangle(cornerRadius: 11))
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(title).font(.system(size: 14, weight: .semibold))
-                    Text(detail).font(.system(size: EtchDesign.caption)).foregroundStyle(.secondary)
-                }
-                .lineLimit(1)
-                Spacer(minLength: 0)
-                Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 15)
-            .frame(maxWidth: .infinity).frame(height: 72)
-            .etchSurface(highlight: hovering)
-        }
-        .buttonStyle(EtchCardStyle())
-        .onHover { hovering = $0 }
-    }
-}
-
-private struct HistoryCard: View {
-    let entry: HistoryEntry
-    let thumbnail: NSImage?
-    let unavailable: Bool
+private struct AlbumTile: View {
+    let date: Date
+    let thumbnail: Image?
+    let animated: Bool
+    let temporary: Bool
     let open: () -> Void
-    let delete: () -> Void
+    let remove: () -> Void
     @State private var hovering = false
 
     var body: some View {
-        let date = Date(timeIntervalSince1970: Double(entry.createdAt) / 1000)
-        let dimensions = "\(entry.width) × \(entry.height)"
+        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
         Button(action: open) {
-            VStack(alignment: .leading, spacing: 6) {
-                ZStack {
-                    Color.primary.opacity(0.05)
+            GeometryReader { proxy in
+                ZStack(alignment: .bottomLeading) {
+                    Color.white.opacity(0.045)
                     if let thumbnail {
-                        Image(nsImage: thumbnail).resizable().scaledToFit()
-                    } else if unavailable {
-                        Label("无预览", systemImage: "photo").foregroundStyle(.secondary)
+                        thumbnail.resizable().scaledToFill()
+                            .frame(width: proxy.size.width, height: proxy.size.height)
+                            .scaleEffect(hovering && animated ? 1.04 : 1)
                     } else {
-                        ProgressView().controlSize(.small)
+                        EtchIcon.photo.view(20).foregroundStyle(Abyss.dim)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
-                }
-                .frame(height: 96)
-                .clipShape(RoundedRectangle(cornerRadius: EtchDesign.controlRadius))
-                Text(date, format: .dateTime.month().day().hour().minute())
-                    .font(.system(size: 12, weight: .medium).monospacedDigit())
-                    .frame(height: 24)
-                    .padding(.leading, 4).padding(.trailing, 25)
-                    .lineLimit(1).minimumScaleFactor(0.85)
+                    LinearGradient(colors: [.clear, .black.opacity(0.69)], startPoint: .center, endPoint: .bottom)
+                    HStack {
+                        Text(date, format: .dateTime.hour().minute()).monospacedDigit()
+                        if temporary { Text("临时") }
+                    }
+                    .font(.system(size: 11, weight: .medium)).shadow(radius: 2)
+                    .padding(.leading, 10).padding(.bottom, 8)
+                }.foregroundStyle(.white)
             }
-            .padding(7)
-            .etchSurface(highlight: hovering, radius: 14)
+            .clipShape(shape)
+            .overlay(shape.strokeBorder(hovering ? Abyss.mint : .white.opacity(0.15), lineWidth: 1))
+            .contentShape(shape)
         }
-        .buttonStyle(EtchCardStyle())
-        .help("重新编辑  \(dimensions)")
-        .accessibilityLabel("打开截图，\(dimensions)")
+        .buttonStyle(EtchCardStyle(animated: animated))
+        .accessibilityLabel(temporary ? "编辑临时预览" : "编辑截图 \(date.formatted())")
+        .overlay(alignment: .topTrailing) {
+            Button(action: remove) {
+                (temporary ? EtchIcon.close : .trash).view(15).foregroundStyle(.white)
+                    .frame(width: 26, height: 26).background(.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 6))
+            }.buttonStyle(.plain).padding(5)
+                .opacity(hovering || temporary ? 1 : 0)
+                .accessibilityLabel(temporary ? "关闭临时预览" : "从历史记录删除")
+        }
         .onHover { hovering = $0 }
-        .overlay(alignment: .bottomTrailing) {
-            Button(action: delete) {
-                Image(systemName: "trash").frame(width: 28, height: 30).contentShape(Rectangle())
-            }
-            .buttonStyle(.borderless).foregroundStyle(.secondary)
-            .accessibilityLabel("删除这张截图").help("从历史记录删除")
-            .padding(6)
-        }
+        .animation(animated ? .easeOut(duration: 0.18) : nil, value: hovering)
     }
 }

@@ -10,9 +10,9 @@ final class EditorNotice: EtchPanelView {
         label.maximumNumberOfLines = 3
         label.lineBreakMode = .byTruncatingTail
         let icon = NSImageView()
-        let symbol = error ? "exclamationmark.triangle.fill" : (busy ? "hourglass" : "info.circle.fill")
-        icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-        icon.contentTintColor = error ? .systemRed : .controlAccentColor
+        let symbol: EtchIcon = error ? .warning : (busy ? .busy : .info)
+        icon.image = symbol.image()
+        icon.contentTintColor = error ? .systemRed : EtchDesign.accent
         let row = NSStackView(views: [icon, label])
         row.spacing = 7
         row.alignment = .centerY

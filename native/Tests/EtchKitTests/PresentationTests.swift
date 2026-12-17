@@ -75,9 +75,58 @@ final class PresentationTests: AppKitTestCase {
     func testEveryToolHasOneShortcutAndAnAvailableIcon() {
         XCTAssertEqual(Set(EtchTool.toolbarOrder), Set(EtchTool.allCases))
         XCTAssertEqual(Set(EtchTool.toolbarOrder.map(\.keyEquivalent)).count, EtchTool.allCases.count)
+        XCTAssertEqual(Set(EtchTool.toolbarOrder.map(\.icon)).count, EtchTool.allCases.count)
         for tool in EtchTool.toolbarOrder {
-            XCTAssertNotNil(NSImage(systemSymbolName: tool.symbol, accessibilityDescription: nil), tool.symbol)
             XCTAssertTrue(tool.help.contains(tool.keyEquivalent.uppercased()))
+        }
+    }
+
+    func testAllIconTemplatesDrawDistinctVisibleShapesAtMenuAndRetinaSizes() throws {
+        for pixels in [16, 36] {
+            var shapes = Set<Data>()
+            for icon in EtchIcon.allCases {
+                let image = icon.image(pixels == 16 ? 16 : 18)
+                XCTAssertTrue(image.isTemplate)
+                let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: pixels,
+                    pixelsHigh: pixels, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                    isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+                NSGraphicsContext.saveGraphicsState()
+                NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
+                image.draw(in: NSRect(x: 0, y: 0, width: pixels, height: pixels))
+                NSGraphicsContext.restoreGraphicsState()
+                let alpha = Data((0..<(pixels * pixels)).map { index in
+                    let value = bitmap.colorAt(x: index % pixels, y: index / pixels)?.alphaComponent ?? 0
+                    return UInt8((value * 255).rounded())
+                })
+                XCTAssertTrue(alpha.contains { $0 > 127 }, "\(icon) has no solid pixels")
+                XCTAssertTrue(alpha.contains(0), "\(icon) has no transparent background")
+                XCTAssertTrue(shapes.insert(alpha).inserted, "Duplicate artwork for \(icon)")
+            }
+        }
+    }
+
+    func testMenuAndScrollButtonsUseTheSamePlaybackIcons() throws {
+        let menus = AppMenus()
+        let menu = NSMenu()
+        let hud = ScrollHUDView(size: ScrollHUDLayout.compactSize, showsPreview: false)
+        var presentation = ScrollPresentation()
+        for automatic in [false, true, false] {
+            let previous = presentation
+            presentation.start()
+            presentation.receive(.automatic(automatic))
+            hud.render(presentation, previous: previous)
+            menus.render(menu, state: .scrolling(automatic: automatic))
+            let title = automatic ? "停止自动滚动" : "开启自动滚动"
+            let expected: EtchIcon = automatic ? .stop : .play
+            XCTAssertEqual(menu.item(withTitle: title)?.image?.tiffRepresentation, expected.image().tiffRepresentation)
+            XCTAssertEqual(hud.auto.image?.tiffRepresentation, expected.image(13).tiffRepresentation)
+            for type: NSEvent.EventType in [.mouseEntered, .mouseExited] {
+                let event = try XCTUnwrap(NSEvent.enterExitEvent(with: type, location: .zero, modifierFlags: [],
+                    timestamp: 0, windowNumber: 0, context: nil, eventNumber: 1, trackingNumber: 0, userData: nil))
+                if type == .mouseEntered { hud.auto.mouseEntered(with: event) }
+                else { hud.auto.mouseExited(with: event) }
+                XCTAssertEqual(hud.auto.contentTintColor, automatic ? EtchDesign.caution : .labelColor)
+            }
         }
     }
 

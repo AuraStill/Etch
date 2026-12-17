@@ -25,7 +25,7 @@ private final class ScrollPreviewView: NSView {
         let tail = min(h, (w * detail.height / detail.width).rounded(.up))
         guard let crop = image.cropping(to: CGRect(x: 0, y: extendingUp ? 0 : h - tail, width: w, height: tail)) else { return }
         context.draw(crop, in: detail)
-        NSColor.controlAccentColor.setStroke()
+        EtchDesign.accent.setStroke()
         let strip = max(3, tail * scale)
         let highlight = NSBezierPath(rect: CGRect(x: overview.minX,
                                                   y: extendingUp ? overview.maxY - strip : overview.minY,
@@ -57,9 +57,9 @@ final class ScrollHUDView: NSView {
             preview.frame = CGRect(x: 12, y: 55, width: w - 24, height: h - 103)
             addSubview(preview)
         }
-        configure(auto, "自动滚动", "play.fill", .secondary)
-        configure(cancel, "取消", "xmark", .destructive)
-        configure(done, "完成", "checkmark", .primary)
+        configure(auto, "自动滚动", .play, .secondary)
+        configure(cancel, "取消", .close, .destructive)
+        configure(done, "完成", .check, .primary)
         let available = w - 36
         auto.frame = CGRect(x: 12, y: 12, width: available * 0.41, height: 32)
         cancel.frame = CGRect(x: auto.frame.maxX + 6, y: 12, width: available * 0.27, height: 32)
@@ -71,11 +71,10 @@ final class ScrollHUDView: NSView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
 
-    private func configure(_ button: EtchActionButton, _ title: String, _ icon: String, _ style: EtchActionButton.Style) {
+    private func configure(_ button: EtchActionButton, _ title: String, _ icon: EtchIcon, _ style: EtchActionButton.Style) {
         button.title = title
         button.font = .systemFont(ofSize: EtchDesign.caption, weight: .semibold)
-        button.image = NSImage(systemSymbolName: icon, accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 11, weight: .semibold))
+        button.image = icon.image(13)
         button.imagePosition = .imageLeft
         button.style = style
         button.setAccessibilityLabel(title)
@@ -91,12 +90,12 @@ final class ScrollHUDView: NSView {
         let finishing = state.phase == .finishing
         if state.phase != previous.phase || state.warning != previous.warning {
             let active = state.phase == .capturing(automatic: true)
-            let icon = finishing ? "hourglass" : (state.warning ? "exclamationmark.triangle.fill" : "circle.fill")
-            indicator.image = NSImage(systemSymbolName: icon, accessibilityDescription: nil)?
-                .withSymbolConfiguration(.init(pointSize: state.warning || finishing ? 13 : 8, weight: .medium))
-            indicator.contentTintColor = state.warning ? .systemOrange : (finishing ? .secondaryLabelColor : .systemGreen)
-            configure(auto, active ? "停止滚动" : "自动滚动", active ? "stop.fill" : "play.fill", .secondary)
-            auto.contentTintColor = active ? .systemOrange : .labelColor
+            let icon: EtchIcon = finishing ? .busy : (state.warning ? .warning : .recording)
+            indicator.image = icon.image(state.warning || finishing ? 16 : 13)
+            indicator.contentTintColor = state.warning ? EtchDesign.caution
+                : (finishing ? .secondaryLabelColor : EtchDesign.accent)
+            configure(auto, active ? "停止滚动" : "自动滚动", active ? .stop : .play,
+                      active ? .caution : .secondary)
             [auto, done, cancel].forEach { $0.isEnabled = !finishing }
         }
         guard state.status != status.stringValue else { return }

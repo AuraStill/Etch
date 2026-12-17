@@ -84,7 +84,7 @@ final class PinCanvasView: NSView {
 
     private func buildChrome() {
         let close = chromeButton(
-            symbol: "xmark",
+            icon: .close,
             help: "关闭钉图（Esc）",
             action: #selector(closePin)
         )
@@ -127,7 +127,7 @@ final class PinCanvasView: NSView {
             stack.bottomAnchor.constraint(equalTo: controls.bottomAnchor),
         ])
         stack.addArrangedSubview(chromeButton(
-            symbol: "minus",
+            icon: .minus,
             help: "缩小（⌘−）",
             action: #selector(zoomOut)
         ))
@@ -140,32 +140,30 @@ final class PinCanvasView: NSView {
         zoomLabel = label
         stack.addArrangedSubview(label)
         stack.addArrangedSubview(chromeButton(
-            symbol: "plus",
+            icon: .plus,
             help: "放大（⌘+）",
             action: #selector(zoomIn)
         ))
         stack.addArrangedSubview(chromeButton(
-            symbol: "arrow.down.right.and.arrow.up.left",
+            icon: .fit,
             help: "适应窗口（⌘0 / 双击图片）",
             action: #selector(zoomToFit)
         ))
     }
 
     private func chromeButton(
-        symbol: String,
+        icon: EtchIcon,
         help: String,
         action: Selector
     ) -> NSButton {
         let button = NSButton(
-            image: NSImage(
-                systemSymbolName: symbol,
-                accessibilityDescription: help
-            ) ?? NSImage(),
+            image: icon.image(),
             target: self,
             action: action
         )
         button.isBordered = false
-        button.contentTintColor = symbol == "xmark" ? .white : .labelColor
+        button.contentTintColor = icon == .close ? .white : .labelColor
+        button.setAccessibilityLabel(help)
         button.toolTip = help
         button.translatesAutoresizingMaskIntoConstraints = false
         button.widthAnchor.constraint(equalToConstant: 28).isActive = true
@@ -391,6 +389,7 @@ final class PinCanvasView: NSView {
 }
 
 public final class PinWindowController: NSWindowController, NSWindowDelegate {
+    var onClose: (() -> Void)?
     private static var retained: [PinWindowController] = []
     private let canvas: PinCanvasView
     private let selectText: Bool
@@ -465,6 +464,7 @@ public final class PinWindowController: NSWindowController, NSWindowDelegate {
 
     public func windowWillClose(_ notification: Notification) {
         canvas.imageText.stop()
+        onClose?()
         Self.retained.removeAll { $0 === self }
     }
 }

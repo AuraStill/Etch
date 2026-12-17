@@ -3,8 +3,11 @@ import SwiftUI
 
 public final class HomeWindowController: NSWindowController, NSWindowDelegate {
     public var onClose: (() -> Void)?
+    let presentation: HomePresentation
+    private var introduction: Task<Void, Never>?
 
     public init(homeView: HomeView) {
+        presentation = homeView.presentation
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 708, height: 510),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
@@ -12,6 +15,9 @@ public final class HomeWindowController: NSWindowController, NSWindowDelegate {
             defer: false
         )
         window.title = "Etch"
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.backgroundColor = NSColor(Abyss.black)
+        window.titlebarSeparatorStyle = .none
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.isMovableByWindowBackground = true
@@ -30,10 +36,41 @@ public final class HomeWindowController: NSWindowController, NSWindowDelegate {
     }
 
     public func show() {
-        if let window { EtchDesign.reveal(window, activate: true) }
+        guard let window else { return }
+        EtchDesign.reveal(window, activate: true)
+        // macOS may reveal an accessory window without granting keyboard focus.
+        // Play one cycle in that case, then wait for the user to activate it.
+        introduction?.cancel()
+        introduction = nil
+        if !window.isKeyWindow {
+            introduction = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(8)) } catch { return }
+                self?.endIntroduction()
+            }
+        }
+        updateActivity()
     }
 
+    private func endIntroduction() {
+        introduction?.cancel()
+        introduction = nil
+        updateActivity()
+    }
+
+    private func updateActivity() {
+        let visible = (window?.isKeyWindow == true || introduction != nil)
+            && window?.occlusionState.contains(.visible) == true
+        if presentation.active != visible { presentation.active = visible }
+    }
+
+    public func windowDidBecomeKey(_ notification: Notification) { endIntroduction() }
+    public func windowDidResignKey(_ notification: Notification) { endIntroduction() }
+    public func windowDidChangeOcclusionState(_ notification: Notification) { updateActivity() }
+
     public func windowWillClose(_ notification: Notification) {
+        introduction?.cancel()
+        introduction = nil
+        presentation.active = false
         onClose?()
     }
 }
