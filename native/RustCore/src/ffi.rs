@@ -144,7 +144,8 @@ fn checked_rgba_len(width: u32, height: u32) -> Option<usize> {
 // Only opaque RGBA can go straight from a premultiplied CGContext to PNG.
 // Leave unpremultiplication and color conversion for other images to ImageIO.
 fn clipboard_png(rgba: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
-    if rgba.chunks_exact(4).any(|pixel| pixel[3] != 255) {
+    let (pixels, _) = rgba.as_chunks::<4>();
+    if pixels.iter().any(|pixel| pixel[3] != 255) {
         return None;
     }
     let mut bytes = Vec::new();
