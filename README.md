@@ -20,7 +20,7 @@
   - 备注/文字编辑支持**实时悬浮格式条**（`A− / 字号 / A+ / 完成`，不抢占输入焦点）、`⌘±` 实时调字号、多行自动增高、中文输入法安全 `Esc` 保护与连续创建。
   - 工具栏随窗口宽度调整，窄窗也能直接复制、保存、钉图和切换颜色。样式检视器支持自定义色板、HSB、不透明度和字号线宽调节。
 - **全功能输出与本地离线能力**：
-  - 一键复制（ImageIO 无损 PNG + TIFF 双格式）、原子流式保存 PNG、悬浮钉图（支持长图分块缩放与拖拽）。
+  - 一键复制（无损 PNG + TIFF 双格式，写入剪贴板后异步归档）、原子流式保存 PNG、悬浮钉图（支持长图分块缩放与拖拽）。
   - 开启「设置 → 本地文字识别」后，在编辑器或钉图上拖选简繁中文、英文、数字和常用标点。双击可选英文单词或连续数字，三击选整行。点「识别文字」可校对全文，再复制选区或全部内容。
   - 延迟 3 秒倒计时截图、最近 3 张本地历史记录快速二次编辑。
 
@@ -138,14 +138,19 @@ flowchart TB
 ./scripts/test-scroll-browser.sh --stress
 ./scripts/test-scroll-live.sh
 
+# 对比 v2.3.0 和当前 2.4.0 源码，使用离屏窗口和独立剪贴板
+./scripts/benchmark-native.sh > /tmp/etch-performance.csv
+
 # 构建并本地签名 native/build/Etch.app
 ./scripts/build-native.sh
 
-# 生成发布镜像 native/build/Etch-2.3.0-arm64.dmg
+# 生成发布镜像 native/build/Etch-2.4.0-arm64.dmg
 ./scripts/build-release.sh
 ```
 
 ---
+
+[查看 2.4.0 与 2.3.0 的性能对比和测试方法](docs/PERFORMANCE-2.4.0.md)
 
 ## 目录结构
 
