@@ -138,13 +138,13 @@ flowchart TB
 ./scripts/test-scroll-browser.sh --stress
 ./scripts/test-scroll-live.sh
 
-# 对比 v2.3.0 和当前 2.4.0 源码，使用离屏窗口和独立剪贴板
+# 在 v2.4.0 标签下复现与 v2.3.0 的性能对比，使用离屏窗口和独立剪贴板
 ./scripts/benchmark-native.sh > /tmp/etch-performance.csv
 
 # 构建并本地签名 native/build/Etch.app
 ./scripts/build-native.sh
 
-# 生成发布镜像 native/build/Etch-2.4.0-arm64.dmg
+# 生成发布镜像 native/build/Etch-2.4.1-arm64.dmg
 ./scripts/build-release.sh
 ```
 
