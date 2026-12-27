@@ -1,6 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+version="$(python3 -B scripts/release_version.py --debian)"
 cargo build --locked --release -p etch-desktop
 out="${CARGO_TARGET_DIR:-target}/release"
 arch="$(dpkg --print-architecture)"
@@ -31,7 +32,7 @@ unlink "$stage/debian/control"
 rmdir "$stage/debian"
 cat > "$stage/DEBIAN/control" <<EOF
 Package: etch-preview
-Version: 3.0.0~rc4
+Version: $version
 Section: graphics
 Priority: optional
 Architecture: $arch
@@ -40,7 +41,7 @@ Depends: $deps, libvulkan1, libxkbcommon-x11-0
 Recommends: tesseract-ocr, tesseract-ocr-eng, tesseract-ocr-chi-sim, tesseract-ocr-chi-tra, fonts-noto-cjk, xdg-desktop-portal
 Description: Etch screenshot and annotation desktop preview
 EOF
-deb="$out/etch-preview_3.0.0~rc4_$arch.deb"
+deb="$out/etch-preview_${version}_$arch.deb"
 dpkg-deb --build --root-owner-group "$stage" "$deb"
 dpkg-deb --info "$deb"
 dpkg-deb --contents "$deb"

@@ -44,9 +44,13 @@ jobs:
             libwayland-dev libxkbcommon-dev libxcb1-dev libxkbcommon-x11-dev libvulkan1 \
             libxcb-randr0-dev libxcb-render0-dev libxcb-res0-dev libxcb-xkb-dev \
             libpipewire-0.3-dev libspa-0.2-dev libssl-dev fonts-dejavu-core fonts-noto-cjk
+      - name: Test distribution identity and notarization policy
+        if: runner.os == 'macOS'
+        run: python3 -B scripts/test_macos_release.py -v
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
+      - run: cargo test --locked --workspace --features etch-desktop/distribution
       - run: cargo build --locked --workspace --release
       - name: Check capture startup and measurement harness
         if: runner.os == 'macOS'
@@ -67,6 +71,12 @@ jobs:
             choco install nsis --yes --no-progress
           }
           ./scripts/package-gpui-windows.ps1
+      - name: Verify installer signing with a disposable test certificate
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          ETCH_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: ./scripts/test-gpui-windows-signing.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: Etch-Preview-${{ runner.os }}

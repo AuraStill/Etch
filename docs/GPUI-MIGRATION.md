@@ -81,6 +81,12 @@ cargo test --locked -p etch-platform --test desktop_contract
 | Linux x86_64 GNU | Ubuntu 24.04 托管环境通过全工作区 Clippy、测试、Release 构建和 Debian 打包，另有 125% 左屏与 200% 竖屏模拟 | Debian 包安装、X11 与 Wayland 的门户、焦点、剪贴板所有权、浮窗避让待实测 |
 | 回归 | 工作区 fmt、Clippy、构建、46 项常规测试，另有独立粘贴板、Vision、双屏采集、手动滚动及 4 项原生采集生命周期测试。旧版 Rust 75 与 Swift 146 项常规回归通过，另有 198 组网页轨迹、Vision 位移与双语测试 | 三端读屏、完整端到端时间和稳定发布签名仍待验收 |
 
+### rc.5 分发与升级
+
+- [发布签名与权限升级](GPUI-SIGNING.md)使用独立的分发构建。正式标识沿用 `com.etch.screenshot`，预览和调试不共用正式身份。版本由 Cargo 元数据提供，构建 214。原版稳定通道与已安装的 RC4 不变。
+- 本机通过两种配置各 46 项工作区测试、Clippy、分发 Release 编译及 Apple Silicon 临时签名 DMG 验证。签名流程回归覆盖身份错配、升级双向检查、构建号、公证状态、票据失败和临时签名重建。Windows 工作流增加临时证书和 NSIS 释放后验签。
+- 待完成真实 Developer ID 签名、公证票据、两次同团队分发间的授权保留实测、Windows 可信签名及时间戳。CI 记录见[工作流](https://github.com/AuraStill/Etch/actions/workflows/desktop.yml)。Windows、Linux 实机后置。
+
 ### rc.4 跨平台发布
 
 - [三端构建与发布](GPUI-RC4.md#三端构建与发布)记录 PR、原生回归与安装包的验证边界。GitHub macOS 15 队列首次未取得执行机器，切换到 macOS 26 Intel，保留手动 Apple Silicon 入口。合并依据为 PR 最新提交的三端 CI 和独立原生回归，发布时核对构件摘要与最终校验清单。

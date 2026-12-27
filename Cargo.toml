@@ -5,9 +5,13 @@ members = ["crates/etch-engine", "crates/etch-platform", "crates/etch-desktop"]
 exclude = ["native/RustCore"]
 
 [workspace.package]
-version = "3.0.0-rc.4"
+version = "3.0.0-rc.5"
 edition = "2024"
 license = "Apache-2.0"
+
+[workspace.metadata.distribution]
+# Monotone across both the native release (213) and GPUI previews.
+build = 214
 
 [workspace.dependencies]
 etch-core = { path = "native/RustCore" }

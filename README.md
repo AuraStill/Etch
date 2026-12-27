@@ -11,6 +11,8 @@
 
 ## Rust + GPUI 桌面预览 3.0.0-rc.4
 
+当前源码正在准备 RC5。正式版的证书、公证、升级身份检查和发布前验证见[分发指南](docs/GPUI-SIGNING.md)。下表对应已发布的 RC4。
+
 [三端预览包与校验值](https://github.com/AuraStill/Etch/releases/tag/v3.0.0-rc.4) · [安装、权限与使用指南](docs/GPUI-QUICKSTART.md) · [实测数据](docs/GPUI-RC4.md)
 
 | 平台 | 安装包 | 验证范围 |

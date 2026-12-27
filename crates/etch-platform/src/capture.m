@@ -85,7 +85,7 @@ void etch_preview_menu(EtchMenuCallback callback) {
   owner.callback = callback;
   owner.item = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
   owner.item.button.image = [NSImage imageWithSystemSymbolName:@"viewfinder" accessibilityDescription:@"Etch 截图"];
-  owner.item.button.toolTip = @"Etch Preview";
+  owner.item.button.toolTip = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleDisplayName"] ?: @"Etch";
   NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Etch"];
   for (NSString *name in @[@"框选截图", @"延迟 3 秒截图", @"显示 Etch"]) {
     NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:name action:@selector(invoke:) keyEquivalent:@""];
