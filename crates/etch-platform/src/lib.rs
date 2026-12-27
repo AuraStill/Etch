@@ -1,5 +1,11 @@
 use anyhow::{Context, Result, ensure};
 use etch_engine::{MAX_EDGE, check_size};
+// Release identity never depends on the version, CPU or signing certificate.
+#[cfg(feature = "distribution")]
+pub const APP_ID: &str = "com.etch.screenshot";
+#[cfg(not(feature = "distribution"))]
+pub const APP_ID: &str = "com.etch.screenshot.preview";
+
 pub mod ocr;
 pub mod screen;
 pub mod scroll;

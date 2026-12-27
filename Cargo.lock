@@ -1409,7 +1409,7 @@ dependencies = [
 
 [[package]]
 name = "etch-desktop"
-version = "3.0.0-rc.4"
+version = "3.0.0-rc.5"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -1424,7 +1424,7 @@ dependencies = [
 
 [[package]]
 name = "etch-engine"
-version = "3.0.0-rc.4"
+version = "3.0.0-rc.5"
 dependencies = [
  "anyhow",
  "cosmic-text",
@@ -1436,7 +1436,7 @@ dependencies = [
 
 [[package]]
 name = "etch-platform"
-version = "3.0.0-rc.4"
+version = "3.0.0-rc.5"
 dependencies = [
  "anyhow",
  "arboard",

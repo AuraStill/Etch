@@ -174,7 +174,7 @@ impl Workbench {
                                 display_id: id,
                                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                                 window_min_size: Some(size(px(660.), px(510.))),
-                                app_id: Some("com.etch.screenshot.preview".into()),
+                                app_id: Some(etch_platform::APP_ID.into()),
                                 ..Default::default()
                             },
                             move |w, cx| {
@@ -349,7 +349,7 @@ fn overlay_options(
         }),
         display_id,
         kind,
-        app_id: Some("com.etch.screenshot.preview".into()),
+        app_id: Some(etch_platform::APP_ID.into()),
         titlebar: None,
         is_movable: false,
         is_resizable: false,

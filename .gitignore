@@ -6,3 +6,13 @@ native/.build/
 native/build/
 native/RustCore/target/
 /target/
+
+# Signing credentials and local packaging files
+*.p12
+*.pfx
+*.p8
+*.key
+*.keychain-db
+.env
+.env.local
+__pycache__/

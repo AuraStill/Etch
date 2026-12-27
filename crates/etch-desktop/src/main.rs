@@ -589,7 +589,7 @@ impl Workbench {
                     .await?;
                 cx.open_window(
                     WindowOptions {
-                        app_id: Some("com.etch.screenshot.preview".into()),
+                        app_id: Some(etch_platform::APP_ID.into()),
                         kind: if cfg!(target_os = "windows") {
                             WindowKind::PopUp
                         } else if cfg!(target_os = "macos") {
@@ -728,7 +728,7 @@ fn open_home(cx: &mut App, file: Option<PathBuf>) -> Task<Result<WindowHandle<Wo
     let bounds = Bounds::centered(None, size(px(1000.), px(690.)), cx);
     cx.open_window(
         WindowOptions {
-            app_id: Some("com.etch.screenshot.preview".into()),
+            app_id: Some(etch_platform::APP_ID.into()),
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(660.), px(510.))),
             ..Default::default()

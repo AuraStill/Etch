@@ -17,5 +17,6 @@ async-lock = "3"
 unicode-segmentation = "1.13"
 
 [features]
+distribution = ["etch-platform/distribution"]
 # Local GPUI benchmarks only. Real capture needs an explicit protected mode.
 soak = []
