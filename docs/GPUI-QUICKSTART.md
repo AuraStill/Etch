@@ -1,18 +1,43 @@
 # Etch Preview 3.0.0-rc.4 使用指南
 
-本次预览包适用于 Apple Silicon Mac。最低系统版本为 macOS 13，本轮实机环境为 macOS 27.4。保留 Etch 2.4.1 作为稳定版。Windows 和 Linux 提供源码与打包脚本，尚未完成实机验收。
+预览版提供 macOS、Windows 和 Linux 安装包。macOS 最低系统版本为 13，本轮实机环境为 Apple Silicon、macOS 27.4。Windows 和 Linux 已通过 CI 测试和打包，尚未完成实机验收。Etch 2.4.1 继续作为 macOS 稳定版。
 
 ## 安装与更新
 
-1. 从 [GitHub Releases](https://github.com/AuraStill/Etch/releases) 选择 **Etch Preview 3.0.0-rc.4**，下载 `Etch-Preview-3.0.0-rc.4-arm64.dmg` 和 `SHA256SUMS`。
-2. 在两个文件所在的同一目录运行下方命令。文件名后显示 `OK` 表示下载内容与本次打包记录一致。此包仅本地签名，未使用 Developer ID 或经 Apple 公证。系统无法验证来源时，先核实发布者和校验值。有疑问请停止安装。
-3. 打开映像，把 **Etch Preview.app** 拖入「应用程序」，推出映像。从「应用程序」启动。已有的 **Etch.app** 可以保留。若两个版本使用相同的全局键，请先退出其中一个或在首页更换预设。
+从 [3.0.0-rc.4 发布页](https://github.com/AuraStill/Etch/releases/tag/v3.0.0-rc.4) 下载对应安装包和 `SHA256SUMS`。在同一目录中核对文件名和 SHA-256，核对失败时请停止安装。预览包尚未使用 Apple Developer ID、公证或 Windows 代码签名证书。
+
+### macOS · Apple Silicon
 
 ```sh
-shasum -a 256 -c SHA256SUMS
+grep 'arm64.dmg$' SHA256SUMS | shasum -a 256 -c -
 ```
 
+打开 `Etch-Preview-3.0.0-rc.4-arm64.dmg`，将 Etch Preview.app 拖入「应用程序」，推出映像后启动。可以保留稳定版。若两个版本使用相同的全局键，请先退出其中一个或在首页更换预设。已装构建 12 且校验一致的 Mac 可以继续使用原安装和权限。
+
+### Windows · x64
+
+在 PowerShell 中运行以下命令，确认哈希与校验文件中对应行一致，再打开安装程序。应用安装在当前用户目录，从开始菜单启动，可在系统「已安装的应用」中卸载。
+
+```powershell
+Get-FileHash .\Etch-Preview-3.0.0-rc.4-x64.exe -Algorithm SHA256
+Select-String -Path .\SHA256SUMS -Pattern 'x64.exe$'
+```
+
+### Linux · Ubuntu 24.04 amd64
+
+```sh
+grep 'amd64.deb$' SHA256SUMS | sha256sum -c -
+sudo apt install ./Etch-Preview-3.0.0-rc.4-amd64.deb
+```
+
+安装后从应用菜单启动 Etch Preview，或运行 `etch-preview`。Wayland 的截图和快捷键受桌面门户与合成器支持情况影响。自动滚动不可用时可使用手动滚动。
+
+Windows 和 Linux 的离线识字依赖本机 Tesseract。将 `tesseract` 加入 PATH 并用 `tesseract --list-langs` 检查 `eng`、`chi_sim` 和 `chi_tra`。修改环境变量后重新启动应用。
+
 ## 第一次截图
+
+Windows 与 Linux X11 默认按 Ctrl Shift 5 截图，可改为 Ctrl Shift 6。Wayland 在首页申请全局键，按桌面环境提示完成。下文以 macOS 为例，Windows 与 Linux 的常用编辑组合键使用 Ctrl 代替 ⌘。
+
 
 可以先选「用示例练习全屏框选」，无需读取桌面。正式截图时在「系统设置 → 隐私与安全性 → 屏幕与系统音频录制」中允许 **Etch Preview**，较早系统中该项称为「屏幕录制」。仅自动滚动另需在「辅助功能」中允许同一应用。修改后完全退出预览版并重新启动。
 

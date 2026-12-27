@@ -77,9 +77,13 @@ cargo test --locked -p etch-platform --test desktop_contract
 | 范围 | 已验证 | 实机或发布前仍待验证 |
 | --- | --- | --- |
 | macOS arm64 | Debug 和 Release、本地签名、内置图横屏与竖屏切换、快捷键注册与更换、框选、选中编辑、钉图、长图练习、识字校对及取消、双屏真实采集与停流、真实手动和双向自动滚动、重复启停的内存对照、标注图和长图的通用粘贴板 PNG 与 TIFF 跨应用回读、安装版实体热键至标注复制及归焦、整页双向终点与分隔线校验 | 异倍率热插拔和撤回授权按本次约定使用模拟回归 |
-| Windows x86_64 MSVC | 引擎和平台层目标 Clippy，150% 副屏模拟、原像素裁剪和 PNG 回读 | 本机缺少 `llvm-rc`，完整 GPUI 构建、安装与卸载、DXGI、热键、托盘、置顶及剪贴板需 Windows 验证 |
-| Linux x86_64 GNU | 引擎目标 Clippy，单独检查 X11 与 Wayland 快捷键、托盘、窗口和 X11 定向滚动模块，125% 左屏与 200% 竖屏模拟 | 本机缺少 `x86_64-linux-gnu-gcc`，平台与 GPUI 整体构建、Debian 安装、门户、焦点、剪贴板所有权、浮窗避让待实测 |
+| Windows x86_64 MSVC | GitHub 托管环境通过全工作区 Clippy、测试、Release 构建和 NSIS 打包，另有 150% 副屏模拟和 PNG 回读 | 安装与卸载、DXGI、热键、托盘、置顶及剪贴板需 Windows 实机验证 |
+| Linux x86_64 GNU | Ubuntu 24.04 托管环境通过全工作区 Clippy、测试、Release 构建和 Debian 打包，另有 125% 左屏与 200% 竖屏模拟 | Debian 包安装、X11 与 Wayland 的门户、焦点、剪贴板所有权、浮窗避让待实测 |
 | 回归 | 工作区 fmt、Clippy、构建、46 项常规测试，另有独立粘贴板、Vision、双屏采集、手动滚动及 4 项原生采集生命周期测试。旧版 Rust 75 与 Swift 146 项常规回归通过，另有 198 组网页轨迹、Vision 位移与双语测试 | 三端读屏、完整端到端时间和稳定发布签名仍待验收 |
+
+### rc.4 跨平台发布
+
+- [三端构建与发布](GPUI-RC4.md#三端构建与发布)记录 PR、原生回归与安装包的验证边界。GitHub macOS 15 队列首次未取得执行机器，切换到 macOS 26 Intel，保留手动 Apple Silicon 入口。合并依据为 PR 最新提交的三端 CI 和独立原生回归，发布时核对构件摘要与最终校验清单。
 
 ### rc.4 macOS 验收
 
@@ -100,7 +104,7 @@ cargo test --locked -p etch-platform --test desktop_contract
 
 - [长图浮窗](../crates/etch-desktop/src/scroll.rs)按四角寻找空位，空间不足时优先转到另一显示器。采样、滚动、匹配、预览与完成均由单一后台工作线程管理。每次自动滚动重新确认目标，失效时回到手动。Wayland 仅手动。练习图已验证单步、自动、暂停、取消确认、完成后编辑。
 - [文字识别](../crates/etch-desktop/src/reader.rs)仅处理合成后选区，马赛克区域另做不透明遮挡，校对层不改动原图。macOS 用本机 Vision，其他平台使用本机 Tesseract。[历史与偏好](../crates/etch-platform/src/storage.rs)以原子清单管理，导入保留原文件和撤销快照。已在临时目录验证缺图、重复导入、回滚、三张上限和损坏配置。
-- [跨平台工作流](../.github/workflows/desktop.yml)在目标平台构建应用和安装包。当前提供 macOS 本机包，Windows、Linux 交付脚本及模拟测试。默认入口仍由原版承担，正式切换以三端实机和签名验证为准。
+- [跨平台工作流](../.github/workflows/desktop.yml)在目标平台构建应用和安装包。macOS 使用本机实测包，Windows 和 Linux 提供流水线构建的预览包。默认入口仍由原版承担，正式切换以三端实机和签名验证为准。
 
 ### 阶段 2 验证与补齐
 

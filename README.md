@@ -1,7 +1,7 @@
 # Etch
 
-> 轻量、极速、原生美观的 macOS 截图、标注与滚动长截图工作台。  
-> 基于 **Swift / AppKit + Objective-C (ScreenCaptureKit / ImageIO) + Rust** 原生架构。识别在本机按需运行，完成后退出辅助进程。
+> 截图、标注与滚动长截图工作台，文字识别在本机完成。
+> **Rust + GPUI** 跨平台预览版支持 macOS、Windows 和 Linux。macOS 稳定版保留 Swift / AppKit 与 Rust 架构。
 
 [![Latest Release](https://img.shields.io/github/v/release/AuraStill/Etch?label=Latest&color=0f766e)](https://github.com/AuraStill/Etch/releases/latest)
 [![License](https://img.shields.io/github/license/AuraStill/Etch?color=2563eb)](LICENSE)
@@ -11,7 +11,13 @@
 
 ## Rust + GPUI 桌面预览 3.0.0-rc.4
 
-[预览版下载](https://github.com/AuraStill/Etch/releases) · [安装、权限与使用指南](docs/GPUI-QUICKSTART.md) · [实测数据](docs/GPUI-RC4.md)
+[三端预览包与校验值](https://github.com/AuraStill/Etch/releases/tag/v3.0.0-rc.4) · [安装、权限与使用指南](docs/GPUI-QUICKSTART.md) · [实测数据](docs/GPUI-RC4.md)
+
+| 平台 | 安装包 | 验证范围 |
+| --- | --- | --- |
+| macOS Apple Silicon | [磁盘映像](https://github.com/AuraStill/Etch/releases/download/v3.0.0-rc.4/Etch-Preview-3.0.0-rc.4-arm64.dmg) | 本地签名，已做双屏实测 |
+| Windows x64 | [当前用户安装器](https://github.com/AuraStill/Etch/releases/download/v3.0.0-rc.4/Etch-Preview-3.0.0-rc.4-x64.exe) | CI 测试和打包，实机验收待完成 |
+| Ubuntu 24.04 amd64 | [Debian 包](https://github.com/AuraStill/Etch/releases/download/v3.0.0-rc.4/Etch-Preview-3.0.0-rc.4-amd64.deb) | CI 测试和打包，X11、Wayland 实机验收待完成 |
 
 Apple Silicon 用户可将 **Etch Preview.app** 与稳定版 **Etch.app** 并排安装。预览包为本地临时签名，尚未公证。更新后若同名开关已开启仍提示录屏权限，请按指南核对预览版的授权条目。
 
@@ -25,7 +31,7 @@ Apple Silicon 用户可将 **Etch Preview.app** 与稳定版 **Etch.app** 并排
 - 在框选、编辑器或钉图中按 `O` 识别文字。拖选、双击选词、回车校对。识别失败保留选区，按 `O` 重试，按 `Esc` 返回编辑。macOS 使用随包的 Vision 辅助程序，Windows 和 Linux 使用本机 Tesseract 与中英文语言包。识别前会额外遮住马赛克区域。
 - 工具栏「调色」可调整色相、饱和度、亮度与透明度。「历史与设置」可以选择默认字号、保存目录，按需开启最近三张图片的本机历史，或从旧版目录导入并撤销导入。
 
-macOS 的 DMG 打包命令是 `./scripts/package-gpui-macos.sh`。Windows 安装器与 Linux Debian 包的构建命令、模拟验证和实机限制见[平台与打包说明](docs/GPUI-ACCEPTANCE.md)。本轮双屏首帧、快捷键、长图内存与 OCR 结果见[rc.4 验收记录](docs/GPUI-RC4.md)。早期增长原因和修复对照见[rc.3](docs/GPUI-RC3.md)与[rc.2](docs/GPUI-RC2.md)。工程边界和操作说明见[迁移计划](docs/GPUI-MIGRATION.md)。开发前请读[工程标准](.agents/skills/etch-desktop/SKILL.md)。下文介绍仍可独立构建与发布的 macOS 2.4.1 版本。
+macOS 的 DMG 打包命令是 `./scripts/package-gpui-macos.sh`。三端工作流和实机限制见[发布与验证说明](docs/GPUI-RC4.md#三端构建与发布)。本轮双屏首帧、快捷键、长图内存与 OCR 结果见[rc.4 验收记录](docs/GPUI-RC4.md)。早期增长原因和修复对照见[rc.3](docs/GPUI-RC3.md)与[rc.2](docs/GPUI-RC2.md)。工程边界和操作说明见[迁移计划](docs/GPUI-MIGRATION.md)。开发前请读[工程标准](.agents/skills/etch-desktop/SKILL.md)。下文介绍仍可独立构建与发布的 macOS 2.4.1 版本。
 
 ---
 

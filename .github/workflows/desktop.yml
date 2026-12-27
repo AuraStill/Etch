@@ -1,6 +1,19 @@
 name: Rust desktop
 
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      apple_silicon:
+        description: Build and test macOS on Apple Silicon
+        type: boolean
+        default: false
+
+concurrency:
+  group: desktop-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -12,7 +25,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, windows-latest, ubuntu-24.04]
+        # Keep PRs independent of the capacity-constrained arm64 queue.
+        os:
+          - ${{ inputs.apple_silicon && 'macos-26' || 'macos-26-intel' }}
+          - windows-latest
+          - ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable

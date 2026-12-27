@@ -2,6 +2,18 @@
 
 2026-12-27，macOS 27.4（26D5036l），arm64，Rust 1.101.0。两块显示器均为 2560 × 1600、2×、60 Hz。本轮保留显示器接线，仅更新预览版的相关授权，专用测试程序覆盖两块屏幕，只在本地处理图像。验收数据只记录计数、耗时、尺寸与资源指标。
 
+## 三端构建与发布
+
+[PR #2 的检查记录](https://github.com/AuraStill/Etch/pull/2/checks)包括桌面工作区和独立原生套件。首次运行的 [Windows](https://github.com/AuraStill/Etch/actions/runs/52090733905/job/161068669468) 和 [Ubuntu](https://github.com/AuraStill/Etch/actions/runs/52090733905/job/161068669121) 均通过格式、Clippy、测试、Release 编译、打包与上传。两个 macOS 作业首次均在等待托管机器时取消，未执行代码。常规检查改用 macOS 26 Intel，手动触发工作流时可选 Apple Silicon。PR 更新和 main 推送分别验证。同一 PR 的过期运行自动取消。
+
+| 平台 | 打包脚本 | 发布说明 |
+| --- | --- | --- |
+| macOS | `./scripts/package-gpui-macos.sh` | 产物架构跟随构建机。Apple Silicon 安装包采用本机预览签名，保留实测构建 12 |
+| Windows x64 | `./scripts/package-gpui-windows.ps1` | NSIS 当前用户安装器，无需全局安装，未做 Authenticode 签名 |
+| Ubuntu 24.04 amd64 | `./scripts/package-gpui-linux.sh` | dpkg 按实际 ELF 推导依赖，包内版本为 `3.0.0~rc4` |
+
+[发布页](https://github.com/AuraStill/Etch/releases/tag/v3.0.0-rc.4)提供安装包和 SHA-256 校验清单。[使用指南](GPUI-QUICKSTART.md)列出安装步骤和 OCR 语言包。CI 的成功仅覆盖对应构建与自动测试，Windows、Linux 的实机交互仍需后续验收。
+
 ## 发布前复核
 
 重装前对构建 10 重复验证。macOS 的录屏预检与显式申请在两次独立启动中都检查了同一条旧签名要求。系统记录的 CDHash 前缀为 `e4eae06a`，当时应用为 `cdf4573b`，系统对旧签名要求的匹配返回 −67050。当前应用的嵌套签名与磁盘映像完整性检查均通过。开发进程的录屏权限与预览版的授权分开计算。更新流程见[使用指南](GPUI-QUICKSTART.md)。
@@ -83,6 +95,8 @@
 在构建 11 安装版另做[连续 140 秒采样](evidence/gpui-mac-authorized/b11-memory.csv)。负载包含两次整页滚动、一次长图跨进程粘贴、切屏、识别和带标注复制，采样间隔约 100 ms，按秒汇总。采样 RSS 峰值 248.50 MiB、物理占用峰值 252.81 MiB，最后分别为 153.69 和 70.70 MiB。该批次早于末帧修复，不能用于判断修复后的长图高度。
 
 构建 12 安装后从首页开始[每约 100 ms 采样 118 秒](evidence/gpui-mac-authorized/b12-memory.csv)，覆盖两次整页滚动和跨应用粘贴长图，随后切屏和识别。RSS 采样最高 304.92 MiB，物理占用最高 341.28 MiB。采样结束尚有操作进行，另在[回到工作台后复查](evidence/gpui-mac-authorized/b12-idle.csv)，RSS 降至 200.69 MiB，物理占用降至 130.91 MiB。仅余 1 个 GPUIView、1 个 CAMetalLayer 和 1 个 Metal 命令队列，IOSurface 驻留 30.4 MiB。这组操作包含 974 万像素长图的编辑、编码和粘贴，不能与短行程反复启停直接比较。
+
+发布提交另测[连续 24 轮](https://github.com/AuraStill/Etch/releases/download/v3.0.0-rc.4/continuous-scroll-24.csv)，48 次滚动全部送达。第 4 轮至最终空闲的 RSS 从 183.84 降至 182.09 MiB，堆在用增加 0.12 MiB，预留保持在 82.80 MiB。全程 RSS 峰值为 201.08 MiB。
 
 ## 本地 OCR
 
