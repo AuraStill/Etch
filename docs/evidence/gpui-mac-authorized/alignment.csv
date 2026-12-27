@@ -1,0 +1,3 @@
+direction,expected_last_delta_px,wrong_delta_px,wrong_votes,moving_votes,matched_samples,changed_samples,correct_votes,final_delta_px,events_received,expected_height_px,observed_height_px,verified_stripes
+down,48,96,10,13,1012,1967,285,48,65,8400,8400,48
+up,-48,-96,7,8,991,2019,277,-48,65,8400,8400,48

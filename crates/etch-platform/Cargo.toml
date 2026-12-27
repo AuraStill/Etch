@@ -1,0 +1,39 @@
+[package]
+name = "etch-platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+etch-engine.workspace = true
+anyhow.workspace = true
+image.workspace = true
+tempfile = "3"
+dirs = "6"
+raw-window-handle = "0.6.2"
+png = "0.18"
+async-channel = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+unicode-segmentation = "1.13"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+global-hotkey = "0.8"
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.14.3", default-features = false, features = ["async-io", "global_shortcuts"] }
+futures-lite = "2"
+x11rb = "0.13.2"
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+tray-icon = { version = "=0.25.1", default-features = false, features = ["ksni"] }
+xcap = "0.11"
+arboard = { version = "3.7", features = ["wayland-data-control"] }
+
+[build-dependencies]
+cc = "1"
+
+[dev-dependencies]
+etch-core.workspace = true

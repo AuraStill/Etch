@@ -1,0 +1,1 @@
+controlled manual scroll: heights=[800, 1120, 1440], result=(1160, 1440)

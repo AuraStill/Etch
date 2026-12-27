@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Etch Preview
+Comment=Capture and annotate screenshots
+Comment[zh_CN]=截图、长截图与标注
+Exec=etch-preview %f
+Icon=etch-preview
+Terminal=false
+Categories=Graphics;Utility;
+MimeType=image/png;image/jpeg;image/webp;image/tiff;

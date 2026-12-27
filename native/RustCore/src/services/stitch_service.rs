@@ -390,14 +390,18 @@ impl ScrollStitcher {
                 .saturating_mul(2)
                 .min(self.max_output_height as usize * row_bytes)
                 .max(needed_bytes);
-            if self
-                .output
-                .try_reserve_exact(target - self.output.len())
-                .is_err()
-            {
+            // Growing a wrapped deque via realloc retained large resident
+            // mappings across repeated captures on macOS. Copy only live rows
+            // into a fresh allocation, and keep the old image on failure.
+            let mut next = Vec::new();
+            if next.try_reserve_exact(target).is_err() {
                 self.hit_output_limit = true;
                 return false;
             }
+            let (head, tail) = self.output.as_slices();
+            next.extend_from_slice(head);
+            next.extend_from_slice(tail);
+            self.output = next.into();
         }
         true
     }
@@ -537,45 +541,46 @@ impl ScrollStitcher {
         let target_width = ((self.width as f64 * scale).round() as u32).max(1);
         let target_height = ((height as f64 * scale).round() as u32).max(1);
         let (front, back) = self.output.as_slices();
-        let read_pixel = |x: usize, y: usize| -> [u8; 4] {
-            let offset = y
-                .saturating_mul(row_bytes)
-                .saturating_add(x.saturating_mul(4));
-            let slice = if offset < front.len() {
-                front.get(offset..offset + 4)
+        let read_pixel = |offset: usize| -> [u8; 4] {
+            let bytes = if offset >= front.len() {
+                &back[offset - front.len()..]
             } else {
-                let offset = offset - front.len();
-                back.get(offset..offset + 4)
+                &front[offset..]
             };
-            slice
-                .and_then(|bytes| bytes.try_into().ok())
-                .unwrap_or([0, 0, 0, 255])
+            if let Some(pixel) = bytes.first_chunk::<4>() {
+                *pixel
+            } else {
+                // An externally supplied Vec may have an odd spare capacity.
+                std::array::from_fn(|c| self.output[offset + c])
+            }
         };
-        // Sample the stitched rows directly, keeping preview cost proportional
-        // to the preview dimensions regardless of the accumulated image size.
-        Ok(RgbaImage::from_fn(target_width, target_height, |x, y| {
-            let sample = |coordinate: u32, source: u32, target: u32, quarter: u64| {
+        // Reuse quarter-pixel positions across rows. Neither the four integer
+        // divisions nor the row offsets need to be recomputed per output pixel.
+        let positions = |coordinate: u32, source: u32, target: u32| {
+            [1, 3].map(|quarter| {
                 (((u64::from(coordinate) * 4 + quarter) * u64::from(source))
                     / (u64::from(target) * 4)) as usize
-            };
-            let left = sample(x, self.width, target_width, 1);
-            let right = sample(x, self.width, target_width, 3);
-            let top = sample(y, height, target_height, 1);
-            let bottom = sample(y, height, target_height, 3);
-            let pixels = [
-                read_pixel(left, top),
-                read_pixel(right, top),
-                read_pixel(left, bottom),
-                read_pixel(right, bottom),
-            ];
-            image::Rgba(std::array::from_fn(|channel| {
-                (pixels
-                    .iter()
-                    .map(|pixel| u16::from(pixel[channel]))
-                    .sum::<u16>()
-                    / 4) as u8
-            }))
-        }))
+            })
+        };
+        let columns: Vec<_> = (0..target_width)
+            .map(|x| positions(x, self.width, target_width).map(|offset| offset * 4))
+            .collect();
+        let mut preview = RgbaImage::new(target_width, target_height);
+        for (y, row) in preview.rows_mut().enumerate() {
+            let [top, bottom] =
+                positions(y as u32, height, target_height).map(|offset| offset * row_bytes);
+            for (out, &[left, right]) in row.zip(&columns) {
+                let a = read_pixel(top + left);
+                let b = read_pixel(top + right);
+                let c = read_pixel(bottom + left);
+                let d = read_pixel(bottom + right);
+                out.0 = std::array::from_fn(|i| {
+                    ((u16::from(a[i]) + u16::from(b[i]) + u16::from(c[i]) + u16::from(d[i])) / 4)
+                        as u8
+                });
+            }
+        }
+        Ok(preview)
     }
 }
 

@@ -1,0 +1,6 @@
+scene,n,p50_ms,p95_ms
+long_pan_tile_plan,2000,0.000041,0.000042
+4k_snapshot,1000,0.000000,0.000042
+512_annotated_tile_bgra,100,0.404396,0.457708
+4k_annotated_rgba,40,17.409729,19.207667
+4k_annotated_png,40,23.505458,25.755167

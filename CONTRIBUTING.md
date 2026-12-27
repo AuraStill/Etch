@@ -2,6 +2,8 @@
 
 欢迎向 Etch 提交 Issue、功能建议和 Pull Request！在开始编码前，请阅读以下开发指南。
 
+根目录 Rust + GPUI 桌面预览版的开发与验收见[迁移计划](docs/GPUI-MIGRATION.md)和[项目技能](.agents/skills/etch-desktop/SKILL.md)。以下约定适用于现有 macOS 版本及其共享核心。改动共享核心时同时执行两套回归。
+
 ## 1. 本地开发环境
 
 - **macOS 13+**（Apple Silicon）

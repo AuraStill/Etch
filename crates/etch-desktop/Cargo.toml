@@ -1,0 +1,21 @@
+[package]
+name = "etch-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+etch-engine.workspace = true
+etch-platform.workspace = true
+anyhow.workspace = true
+image.workspace = true
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "wayland", "x11", "runtime_shaders"] }
+async-channel = "2"
+async-lock = "3"
+
+unicode-segmentation = "1.13"
+
+[features]
+# Local GPUI benchmarks only. Real capture needs an explicit protected mode.
+soak = []

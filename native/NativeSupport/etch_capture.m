@@ -2,7 +2,7 @@
 //
 // 关键并发与内存约束：
 // - 单帧 SCK 截图使用原子三态 `EtchScreenshotBox`（PENDING / COMPLETED / TIMED_OUT），
-//   确保超时后的晚到回调不会造成 `CGImageRef` 泄漏；
+//   确保超时后的晚到回调不会造成 `CMSampleBufferRef` 泄漏；
 // - 60 FPS `SCStream` 回调通过 `SCStreamFrameInfoStatus == SCFrameStatusComplete` 过滤空闲/无效帧，
 //   并使用 `vImagePermuteChannels_ARGB8888` 将 BGRA 转为 RGBA 后把 `malloc` 缓冲区所有权移交给调用方；
 // - 全局滚轮监测区域（`etch_scroll_region`）由 `os_unfair_lock` 保护，避免主线程与全局事件回调数据竞争。
@@ -100,12 +100,12 @@ static SCShareableContent *etch_shareable_content_sync(BOOL allow_cache,
   }
 }
 
-/// Transfers ownership of a ScreenCaptureKit single-frame CGImage safely across
-/// a bounded semaphore wait so a late completion callback cannot leak CGImage.
+/// Transfers ownership of a ScreenCaptureKit single-frame sample safely across
+/// a bounded semaphore wait so a late completion cannot retain a surface.
 @interface EtchScreenshotBox : NSObject {
 @public
   _Atomic(int32_t) state;
-  CGImageRef image;
+  CMSampleBufferRef sample;
   NSError *error;
 }
 @end
@@ -119,34 +119,32 @@ enum {
 @implementation EtchScreenshotBox
 
 - (void)dealloc {
-  if (image != NULL) {
-    CGImageRelease(image);
-    image = NULL;
+  if (sample != NULL) {
+    CFRelease(sample);
+    sample = NULL;
   }
 }
 
 @end
 
-static CGImageRef etch_capture_sck_image_sync(
+static CMSampleBufferRef etch_capture_sck_sample_sync(
     SCContentFilter *filter, SCStreamConfiguration *configuration,
     NSError **error_out) API_AVAILABLE(macos(15.2)) {
   dispatch_semaphore_t captured = dispatch_semaphore_create(0);
   EtchScreenshotBox *box = [[EtchScreenshotBox alloc] init];
   atomic_init(&box->state, ETCH_SCREENSHOT_PENDING);
-  [SCScreenshotManager
-      captureImageWithFilter:filter
-               configuration:configuration
-           completionHandler:^(CGImageRef value, NSError *error) {
-             int32_t expected = ETCH_SCREENSHOT_PENDING;
-             if (atomic_compare_exchange_strong(&box->state, &expected,
-                                                ETCH_SCREENSHOT_COMPLETED)) {
-               if (value != NULL) {
-                 box->image = CGImageRetain(value);
-               }
-               box->error = error;
-               dispatch_semaphore_signal(captured);
-             }
-           }];
+  [SCScreenshotManager captureSampleBufferWithFilter:filter
+      configuration:configuration completionHandler:^(CMSampleBufferRef value, NSError *error) {
+          int32_t expected = ETCH_SCREENSHOT_PENDING;
+          if (atomic_compare_exchange_strong(&box->state, &expected,
+                                             ETCH_SCREENSHOT_COMPLETED)) {
+            if (value != NULL) {
+              box->sample = (CMSampleBufferRef)CFRetain(value);
+            }
+            box->error = error;
+            dispatch_semaphore_signal(captured);
+          }
+        }];
   if (dispatch_semaphore_wait(
           captured, dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC)) != 0) {
     int32_t expected = ETCH_SCREENSHOT_PENDING;
@@ -158,73 +156,36 @@ static CGImageRef etch_capture_sck_image_sync(
                        code:-1
                    userInfo:@{
                      NSLocalizedDescriptionKey :
-                         @"Timed out while capturing ScreenCaptureKit image"
+                         @"Timed out while capturing ScreenCaptureKit sample"
                    }];
       }
       return NULL;
     }
     // Completion raced with timeout and won CAS; wait until it finishes
-    // writing box->image / box->error and signals `captured` (microseconds)
+    // writing box->sample / box->error and signals `captured` (microseconds)
     // so reads below strictly happen-after its writes.
     dispatch_semaphore_wait(captured, DISPATCH_TIME_FOREVER);
   }
   if (error_out != NULL) {
     *error_out = box->error;
   }
-  CGImageRef result = box->image;
-  box->image = NULL;
+  CMSampleBufferRef result = box->sample;
+  box->sample = NULL;
   return result;
 }
 
-@interface EtchRegionFrameOutput : NSObject <SCStreamOutput, SCStreamDelegate> {
-@public
-  os_unfair_lock _callback_lock;
-  _Atomic(bool) _stream_stopped;
-  NSError *_stop_error;  // Guarded by _callback_lock.
-}
-@property(nonatomic, strong) SCStream *stream;
-@property(nonatomic) dispatch_queue_t sample_queue;
-@property(nonatomic) EtchStreamFrameCallback callback;
-@property(nonatomic) EtchStreamStoppedCallback stopped_callback;
-@property(nonatomic) void *callback_context;
-@property(atomic) BOOL accepts_frames;
-@end
-
-@implementation EtchRegionFrameOutput
-
-- (instancetype)init {
-  self = [super init];
-  if (self != nil) {
-    _callback_lock = OS_UNFAIR_LOCK_INIT;
-    atomic_init(&_stream_stopped, false);
-  }
-  return self;
-}
-
-- (void)stream:(SCStream *)stream
-    didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
-                   ofType:(SCStreamOutputType)type {
-  if (!self.accepts_frames || type != SCStreamOutputTypeScreen ||
-      sampleBuffer == NULL) {
-    return;
-  }
-  CFArrayRef attachments =
-      CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
-  if (attachments != NULL && CFArrayGetCount(attachments) > 0) {
-    NSDictionary *info =
-        (__bridge NSDictionary *)CFArrayGetValueAtIndex(attachments, 0);
-    NSNumber *status = info[SCStreamFrameInfoStatus];
-    if (status != nil && status.integerValue != SCFrameStatusComplete) {
-      return;
-    }
-  }
+// Use the same sRGB BGRA path for the frozen frame and the live stream.
+// Keeping the system sample only while copying avoids a full-display
+// CGImage and its drawing cache in every long capture.
+static bool etch_copy_sample(CMSampleBufferRef sampleBuffer,
+                             EtchCaptureResult *out) {
   CVPixelBufferRef pixel_buffer = CMSampleBufferGetImageBuffer(sampleBuffer);
   if (pixel_buffer == NULL ||
       CVPixelBufferGetPixelFormatType(pixel_buffer) !=
           kCVPixelFormatType_32BGRA ||
       CVPixelBufferLockBaseAddress(pixel_buffer, kCVPixelBufferLock_ReadOnly) !=
           kCVReturnSuccess) {
-    return;
+    return false;
   }
 
   const size_t width = CVPixelBufferGetWidth(pixel_buffer);
@@ -232,6 +193,7 @@ static CGImageRef etch_capture_sck_image_sync(
   const size_t source_stride = CVPixelBufferGetBytesPerRow(pixel_buffer);
   const uint8_t *source = CVPixelBufferGetBaseAddress(pixel_buffer);
   if (source != NULL && width > 0 && height > 0 &&
+      source_stride / 4 >= width &&
       width <= UINT32_MAX && height <= UINT32_MAX &&
       width <= SIZE_MAX / 4 && height <= SIZE_MAX / (width * 4)) {
     const size_t target_stride = width * 4;
@@ -252,19 +214,115 @@ static CGImageRef etch_capture_sck_image_sync(
       const uint8_t permutation[4] = {2, 1, 0, 3};
       vImage_Error result = vImagePermuteChannels_ARGB8888(
           &src, &dst, permutation, kvImageNoFlags);
-      // Swift consumes only the copy. Return the source to the screen
-      // capture pool before normalizing or fingerprinting the frame.
+      // The caller owns only the RGBA copy. Release the surface lock first.
       CVPixelBufferUnlockBaseAddress(pixel_buffer, kCVPixelBufferLock_ReadOnly);
-      if (result == kvImageNoError && self.accepts_frames) {
-        self.callback(rgba, target_stride * height, (uint32_t)width,
-                      (uint32_t)height, self.callback_context);
-      } else {
-        free(rgba);
+      if (result == kvImageNoError) {
+        out->pixels = rgba;
+        out->length = target_stride * height;
+        out->width = (uint32_t)width;
+        out->height = (uint32_t)height;
+        return true;
       }
-      return;
+      free(rgba);
+      return false;
     }
   }
   CVPixelBufferUnlockBaseAddress(pixel_buffer, kCVPixelBufferLock_ReadOnly);
+  return false;
+}
+
+static bool etch_capture_sck_rgba(SCContentFilter *filter,
+                                  SCStreamConfiguration *configuration,
+                                  EtchCaptureResult *out,
+                                  NSError **error) API_AVAILABLE(macos(15.2)) {
+  CMSampleBufferRef sample =
+      etch_capture_sck_sample_sync(filter, configuration, error);
+  if (sample == NULL) return false;
+  bool ok = etch_copy_sample(sample, out);
+  CFRelease(sample);
+  return ok;
+}
+
+@interface EtchRegionFrameOutput : NSObject <SCStreamOutput, SCStreamDelegate> {
+@public
+  os_unfair_lock _callback_lock;
+  _Atomic(bool) _stream_stopped;
+  NSError *_stop_error;  // Guarded by _callback_lock.
+@private
+  // Accessed only on sample_queue. ScreenCaptureKit may send the only
+  // complete frame of a stationary display before startCapture returns.
+  BOOL _published;
+  CMSampleBufferRef _earlySample;
+}
+@property(nonatomic, strong) SCStream *stream;
+@property(nonatomic, strong) dispatch_queue_t sample_queue;
+@property(nonatomic) EtchStreamFrameCallback callback;
+@property(nonatomic) EtchStreamStoppedCallback stopped_callback;
+@property(nonatomic) void *callback_context;
+@property(atomic) BOOL accepts_frames;
+- (void)publishFrames;
+@end
+
+@implementation EtchRegionFrameOutput
+
+- (instancetype)init {
+  self = [super init];
+  if (self != nil) {
+    _callback_lock = OS_UNFAIR_LOCK_INIT;
+    atomic_init(&_stream_stopped, false);
+  }
+  return self;
+}
+
+- (void)stream:(SCStream *)stream
+    didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
+                   ofType:(SCStreamOutputType)type {
+  if (type != SCStreamOutputTypeScreen || sampleBuffer == NULL) {
+    return;
+  }
+  CFArrayRef attachments =
+      CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
+  if (attachments != NULL && CFArrayGetCount(attachments) > 0) {
+    NSDictionary *info =
+        (__bridge NSDictionary *)CFArrayGetValueAtIndex(attachments, 0);
+    NSNumber *status = info[SCStreamFrameInfoStatus];
+    if (status != nil && status.integerValue != SCFrameStatusComplete) {
+      return;
+    }
+  }
+  if (!_published) {
+    if (!CMSampleBufferGetImageBuffer(sampleBuffer)) return;
+    if (_earlySample) CFRelease(_earlySample);
+    _earlySample = (CMSampleBufferRef)CFRetain(sampleBuffer);
+    return;
+  }
+  [self deliver:sampleBuffer];
+}
+
+- (void)publishFrames {
+  _published = YES;
+  CMSampleBufferRef early = _earlySample;
+  _earlySample = NULL;
+  if (early) {
+    [self deliver:early];
+    CFRelease(early);
+  }
+}
+
+- (void)dealloc {
+  if (_earlySample) CFRelease(_earlySample);
+}
+
+- (void)deliver:(CMSampleBufferRef)sampleBuffer {
+  if (!self.accepts_frames) return;
+  EtchCaptureResult frame = {0};
+  if (!etch_copy_sample(sampleBuffer, &frame)) return;
+  if (self.accepts_frames) {
+    self.callback(frame.pixels, frame.length, frame.width, frame.height,
+                  self.callback_context);
+  } else {
+    free(frame.pixels);
+  }
 }
 
 - (void)stream:(__unused SCStream *)stream didStopWithError:(NSError *)error {
@@ -308,7 +366,7 @@ bool etch_capture_geometry(CGRect display, CGRect selection, double scale,
   double w = round(selection.size.width * scale);
   double h = round(selection.size.height * scale);
   if (w < 1 || h < 1 || w > UINT32_MAX || h > UINT32_MAX ||
-      w * h > SIZE_MAX / 4) {
+      (size_t)w > SIZE_MAX / 4 / (size_t)h) {
     return false;
   }
   geometry->sourceRect = CGRectOffset(selection, -display.origin.x, -display.origin.y);
@@ -420,14 +478,12 @@ int32_t etch_capture_rect_rgba(double x, double y, double width, double height,
         return -1;
       }
       NSError *capture_error = nil;
-      CGImageRef image =
-          etch_capture_sck_image_sync(filter, configuration, &capture_error);
-      if (image == NULL) {
+      if (!etch_capture_sck_rgba(filter, configuration, result, &capture_error)) {
         result->error = copy_error(capture_error.localizedDescription
                                        ?: @"ScreenCaptureKit returned no image");
         return -1;
       }
-      return etch_capture_image_result(image, result);
+      return 0;
     }
   }
 
@@ -515,12 +571,8 @@ int32_t etch_capture_rect_window_rgba(uint32_t window_id, double x, double y,
       SCStreamConfiguration *configuration = [[SCStreamConfiguration alloc] init];
       SCContentFilter *filter = etch_capture_filter(
           content, window_id, CGRectMake(x, y, width, height), configuration, NULL);
-      if (filter != nil) {
-        CGImageRef image =
-            etch_capture_sck_image_sync(filter, configuration, NULL);
-        if (image != NULL) {
-          return etch_capture_image_result(image, result);
-        }
+      if (filter != nil && etch_capture_sck_rgba(filter, configuration, result, NULL)) {
+        return 0;
       }
     }
   }
@@ -788,6 +840,13 @@ uint32_t etch_window_id_at_point(double x, double y) {
 
 int32_t etch_capture_target_at_point(double x, double y, int32_t preferred_pid,
                                      int32_t *owner_pid, uint32_t *window_id) {
+  return etch_capture_target_with_bounds(x, y, preferred_pid, owner_pid,
+                                         window_id, NULL);
+}
+
+int32_t etch_capture_target_with_bounds(double x, double y, int32_t preferred_pid,
+                                        int32_t *owner_pid, uint32_t *window_id,
+                                        CGRect *window_bounds) {
   if (owner_pid == NULL || window_id == NULL) {
     return -1;
   }
@@ -834,6 +893,7 @@ int32_t etch_capture_target_at_point(double x, double y, int32_t preferred_pid,
       if (CGRectContainsPoint(frame, point)) {
         *owner_pid = pid;
         *window_id = window_number.unsignedIntValue;
+        if (window_bounds != NULL) *window_bounds = frame;
         return 1;
       }
     }
@@ -873,7 +933,8 @@ static EtchScrollStreamHandle *etch_scroll_stream_start_modern(
   }
   configuration.minimumFrameInterval = CMTimeMake(
       1, (int32_t)(frames_per_second == 0 ? 30 : MIN(frames_per_second, 60)));
-  configuration.queueDepth = 8;
+  // Low-rate scrolling keeps only the latest sample in the consumer.
+  configuration.queueDepth = frames_per_second > 0 && frames_per_second <= 15 ? 3 : 8;
   if (@available(macOS 15.0, *)) {
     configuration.showMouseClicks = NO;
   }
@@ -953,6 +1014,9 @@ static EtchScrollStreamHandle *etch_scroll_stream_start_modern(
     output.stopped_callback = stopped_callback;
     output.accepts_frames = YES;
     os_unfair_lock_unlock(&output->_callback_lock);
+    // Preserve delivery order without suspending the capture queue. Stop
+    // disables callbacks before draining this same serial queue.
+    dispatch_async(output.sample_queue, ^{ [output publishFrames]; });
   }
   return handle;
 }

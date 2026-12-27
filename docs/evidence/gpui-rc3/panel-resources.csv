@@ -1,0 +1,10 @@
+build,checkpoint,opened,completed,rss_KiB,footprint_MiB,iosurface_resident_MiB,views,layers,queues
+rc2,baseline,1,1,136576,89.2,22.3,2,2,2
+rc2,six,7,7,155760,176.9,57.9,8,8,8
+rc2,crop,7,7,156048,174.4,57.9,8,8,8
+rc2,cancel,10,7,159984,208.3,71.3,11,11,11
+debug,border3,3,0,127056,83.2,26.8,1,1,1
+debug,border-pins,7,4,146672,96.1,26.8,1,1,1
+rc3,final1,1,1,128576,138.8,26.8,1,1,1
+rc3,final7,7,7,134240,95.1,26.8,1,1,1
+rc3,final16,16,13,134992,98.6,26.8,1,1,1

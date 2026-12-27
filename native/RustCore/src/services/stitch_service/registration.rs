@@ -58,7 +58,7 @@ impl Votes {
 
 /// Match only descriptors that are unique on BOTH sides. A fixed toolbar
 /// contributes to the stationary peak, never to the competing motion peaks.
-fn consensus(old: &[u64], new: &[u64]) -> Option<i32> {
+fn consensus(old: &[u64], new: &[u64], agrees: impl FnOnce(i32) -> bool) -> Option<i32> {
     let mut pairs = HashMap::<u64, (Option<usize>, Option<usize>)>::with_capacity(old.len());
     for (y, &key) in old.iter().enumerate() {
         pairs
@@ -97,7 +97,12 @@ fn consensus(old: &[u64], new: &[u64]) -> Option<i32> {
                     && overlap <= new.len() / 2
                     && continuous_overlap(old, new, *shift, overlap)))
         {
-            return Some(*shift);
+            // Color dithering can eliminate nearly every exact descriptor,
+            // leaving a tiny coherent peak on repeated glyphs. A majority
+            // among those few survivors does not establish page movement.
+            if votes.count * 16 >= overlap || agrees(*shift) {
+                return Some(*shift);
+            }
         }
     }
     (moving == 0 && stationary.distributed(new.len())).then_some(0)
@@ -394,6 +399,36 @@ pub(super) fn viewport_translation(
     translation_with_rows(previous, next, last, &previous.rows, &next.rows)
 }
 
+// Only used when few unique rows survive. Count the moving pixels rather
+// than whitespace or fixed chrome. Ignore minor color rounding. Sampling
+// is bounded even for high resolution frames.
+fn plausible_motion(previous: &RgbaImage, next: &RgbaImage, shift: i32) -> bool {
+    let (a, b) = Edge::from_delta(shift).ordered(previous, next);
+    let delta = shift.unsigned_abs();
+    let (w, h) = a.dimensions();
+    let overlap = h - delta;
+    let margin = (h / 8).min(overlap / 4);
+    let mut changed = 0;
+    let mut aligned = 0;
+    let error = |p: &[u8; 4], q: &[u8; 4]| {
+        p[0].abs_diff(q[0])
+            .max(p[1].abs_diff(q[1]))
+            .max(p[2].abs_diff(q[2]))
+    };
+    for y in (margin..overlap - margin).step_by(overlap.div_ceil(112) as usize) {
+        for x in (w / 50..w - w / 50).step_by(w.div_ceil(120) as usize) {
+            let pixel = &b.get_pixel(x, y).0;
+            if error(pixel, &a.get_pixel(x, y).0) > 24 {
+                changed += 1;
+                aligned += u32::from(error(pixel, &a.get_pixel(x, y + delta).0) <= 12);
+            }
+        }
+    }
+    // Low-texture changes provide too few samples to veto a row match.
+    // Otherwise require the same 3/4 majority as the correspondence vote.
+    changed < 16 || aligned * 4 >= changed * 3
+}
+
 fn translation_with_rows(
     previous: &RgbaImage,
     next: &RgbaImage,
@@ -407,7 +442,8 @@ fn translation_with_rows(
     }
     let old = previous_rows.get_or_init(|| sparse_rows(previous));
     let new = next_rows.get_or_init(|| sparse_rows(next));
-    if let Some(shift) = consensus(old, new).filter(|&s| s != 0) {
+    let agrees = |shift| plausible_motion(previous, next, shift);
+    if let Some(shift) = consensus(old, new, agrees).filter(|&s| s != 0) {
         return Some(shift);
     }
     let stride = previous.width() as usize * 4;
@@ -423,6 +459,7 @@ fn translation_with_rows(
     if let Some(shift) = consensus(
         &strips(&old).collect::<Vec<_>>(),
         &strips(&new).collect::<Vec<_>>(),
+        agrees,
     ) {
         return Some(shift);
     }
@@ -444,8 +481,8 @@ fn translation_with_rows(
     let end = old.len() - super::alignment::detect_fixed_edge(previous, next, false) as usize;
     boundary_shift(&old[top..end], &new[top..end], last)
         .or_else(|| rounded_boundary(previous, next, top, end, &old, &new, last))
-        .or_else(|| consensus(&contrast_strips(previous), &contrast_strips(next)))
-        .or_else(|| consensus(&relative_strips(previous), &relative_strips(next)))
+        .or_else(|| consensus(&contrast_strips(previous), &contrast_strips(next), agrees))
+        .or_else(|| consensus(&relative_strips(previous), &relative_strips(next), agrees))
 }
 
 /// A cache of row fingerprints, built lazily only after losing overlap.

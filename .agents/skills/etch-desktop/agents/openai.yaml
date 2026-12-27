@@ -1,0 +1,4 @@
+interface:
+  display_name: "Etch 桌面工程"
+  short_description: "设计、实现与验证 Etch 三端截图工作流的性能、交互和可扩展性"
+  default_prompt: "使用 $etch-desktop 继续当前 Etch 任务，核对迁移计划并验证受影响的用户流程。"
