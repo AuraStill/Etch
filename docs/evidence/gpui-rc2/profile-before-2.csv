@@ -1,0 +1,16 @@
+scene,round,n,p50_ms,p95_ms
+scroll_reverse_and_return,1,120,0.094834,4.803917
+scroll_repeat,1,120,0.086500,4.744917
+scroll_preview,1,120,0.251812,0.412667
+scroll_reverse_and_return,2,120,0.093208,4.954542
+scroll_repeat,2,120,0.084979,4.936209
+scroll_preview,2,120,0.262250,0.399417
+scroll_reverse_and_return,3,120,0.093749,4.690916
+scroll_repeat,3,120,0.083562,4.697917
+scroll_preview,3,120,0.252499,0.407042
+scroll_reverse_and_return,4,120,0.090563,4.776875
+scroll_repeat,4,120,0.082729,4.759333
+scroll_preview,4,120,0.250479,0.405333
+scroll_reverse_and_return,5,120,0.092833,4.796708
+scroll_repeat,5,120,0.084687,4.712625
+scroll_preview,5,120,0.256105,0.406250

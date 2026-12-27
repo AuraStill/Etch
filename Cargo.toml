@@ -1,0 +1,24 @@
+[workspace]
+resolver = "3"
+members = ["crates/etch-engine", "crates/etch-platform", "crates/etch-desktop"]
+# Keep the SwiftPM-linked staticlib, its release flags and its target directory independent.
+exclude = ["native/RustCore"]
+
+[workspace.package]
+version = "3.0.0-rc.4"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+etch-core = { path = "native/RustCore" }
+etch-engine = { path = "crates/etch-engine" }
+etch-platform = { path = "crates/etch-platform" }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "tiff"] }
+anyhow = "1"
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+lto = "thin"
+strip = "debuginfo"

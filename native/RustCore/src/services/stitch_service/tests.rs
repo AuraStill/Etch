@@ -885,6 +885,21 @@ fn preview_is_bounded_and_does_not_consume_the_stitcher() {
 }
 
 #[test]
+fn wrapped_growth_preserves_logical_row_order_and_is_atomic_at_limit() {
+    let mut session = ScrollStitcher::with_output_budget(document_page(180), 192 * 4 * 420);
+    let bytes = session.output.len();
+    session.output.shrink_to_fit();
+    session.output.rotate_right(192 * 4 * 17);
+    assert!(!session.output.as_slices().1.is_empty());
+    let expected: Vec<_> = session.output.iter().copied().collect();
+    assert!(session.reserve_appended_rows(1));
+    assert!(session.output.capacity() > bytes);
+    assert!(session.output.as_slices().1.is_empty());
+    assert!(!session.reserve_appended_rows(421));
+    assert_eq!(session.output, expected);
+}
+
+#[test]
 fn byte_budget_stops_before_growing_the_buffer_past_the_limit() {
     let page = |offset| RgbaImage::from_fn(100, 100, |_, y| Rgba([(y + offset) as u8, 0, 0, 255]));
     let budget = 140 * 100 * 4;
@@ -1254,4 +1269,57 @@ fn identical_card_templates_cannot_hide_disagreeing_identifiers() {
     // Recovery proposals from either direction must pass the same proof.
     assert!(verify_step(&old, &far, 32, Evidence::Estimate(0.99)).is_none());
     assert!(verify_step(&old, &frame(32), 32, Evidence::Estimate(0.99)).is_some());
+}
+
+#[test]
+fn scaled_preview_matches_reference_across_wrapped_rows() {
+    let mut session = ScrollStitcher::new(document_page(317));
+    session.output.rotate_right(87 * 192 * 4);
+    let pixels: Vec<_> = session.output.iter().copied().collect();
+    for (w, h) in [(1, 2), (115, 190), (191, 316), (192, 317)] {
+        let preview = session.preview(w, h).unwrap();
+        for (x, y, px) in preview.enumerate_pixels() {
+            let sample = |v: u32, n: u32, limit: u32| {
+                [1, 3].map(|q| ((4 * v + q) * n / (4 * limit)) as usize)
+            };
+            let mut sums = [0u16; 4];
+            for sy in sample(y, 317, preview.height()) {
+                for sx in sample(x, 192, preview.width()) {
+                    for (channel, sum) in sums.iter_mut().enumerate() {
+                        *sum += u16::from(pixels[4 * (sy * 192 + sx) + channel]);
+                    }
+                }
+            }
+            assert_eq!(px.0, sums.map(|s| (s / 4) as u8));
+        }
+    }
+}
+
+#[test]
+fn color_rounding_cannot_double_a_short_final_step() {
+    // A few unchanged rows agree on a larger displacement. Most rows have
+    // moved by 48 px but have no bit-exact match after color conversion.
+    let page = RgbaImage::from_fn(256, 976, |x, y| {
+        let v = (x.wrapping_mul(17) + y.wrapping_mul(73)) % 241;
+        let ink = if (x ^ (y * 31)) % 19 < 7 { 24 } else { 208 };
+        Rgba([ink, ink, (v / 2 + 32) as u8, 255])
+    });
+    let crop = |offset| image::imageops::crop_imm(&page, 0, offset, 256, 800).to_image();
+    let first = crop(0);
+    let middle = crop(128);
+    let mut last = crop(176);
+    for p in last.pixels_mut() {
+        p[0] += 1;
+    }
+    for y in [12, 95, 146, 211, 289, 374, 462, 531, 603, 658] {
+        for x in 0..256 {
+            last.put_pixel(x, y, *middle.get_pixel(x, y + 96));
+        }
+    }
+    assert_eq!(scanline_translation(&middle, &last), Some(48));
+    assert_eq!(scanline_translation(&last, &middle), Some(-48));
+    let mut s = ScrollStitcher::new(first);
+    s.push(middle);
+    assert!(s.push(last));
+    assert_eq!(s.finish().unwrap().height(), 976);
 }

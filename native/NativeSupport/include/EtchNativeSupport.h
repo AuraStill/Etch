@@ -81,6 +81,9 @@ int32_t etch_window_owner_pid_at_point(double x, double y);
 uint32_t etch_window_id_at_point(double x, double y);
 int32_t etch_capture_target_at_point(double x, double y, int32_t preferred_pid,
                                      int32_t *owner_pid, uint32_t *window_id);
+int32_t etch_capture_target_with_bounds(double x, double y, int32_t preferred_pid,
+                                        int32_t *owner_pid, uint32_t *window_id,
+                                        CGRect *window_bounds);
 
 EtchScrollStreamHandle *etch_scroll_stream_start(
     double x, double y, double width, double height, uint32_t frames_per_second,

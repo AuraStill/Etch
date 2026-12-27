@@ -1,0 +1,13 @@
+scene,n,p50_ms,p95_ms
+long_pan_tile_plan,2000,0.000042,0.000042
+4k_snapshot,1000,0.000041,0.000042
+4k_freeze_bgra,40,3.711500,4.114292
+1000_selection_moves,100,0.002958,0.004125
+512_annotated_tile_bgra,100,0.209875,0.244875
+4k_annotated_rgba,40,1.170271,1.400625
+1512x1180_selection_rgba,40,0.574458,0.672625
+4k_annotated_png,40,7.153625,7.353208
+note_relayout,100,0.026917,0.027209
+4k_note_arrow_mosaic,40,1.792166,2.046250
+move_note_undo,1000,0.000083,0.000084
+hit_through_100_shapes,2000,0.000083,0.000084

@@ -1,0 +1,10 @@
+build,case,display,source_width,source_height,output_width,output_height,png_ink,tiff_ink,original_app_active,ocr_marker_a,ocr_marker_b,ocr_marker_c
+10,external_hotkey,1,2560,1600,1180,516,1972,1972,true,3,3,3
+10,manual_after_auto_unavailable,1,1160,800,1160,1280,,,,,,
+11,directed_capture_and_copy,1,2560,1600,1180,516,1972,1972,true,3,3,3
+11,edge_down_incorrect,1,1160,800,1160,8448,,,,,,
+11,edge_up_incorrect,1,1160,800,1160,8448,,,,,,
+12,edge_down,1,1160,800,1160,8400,0,0,,,,
+12,edge_up,1,1160,800,1160,8400,,,,,,
+12,directed_capture_and_copy,1,2560,1600,1180,516,1972,1972,true,3,3,3
+12,external_hotkey,1,2560,1600,1180,516,1972,1972,true,3,3,3

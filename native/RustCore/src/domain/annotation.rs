@@ -91,7 +91,7 @@ impl Annotation {
             Self::Note(value) => {
                 valid_rect(&value.rect)
                     && valid_point(&value.arrow_tip)
-                    && value.line_end.as_ref().is_none_or(&valid_point)
+                    && value.line_end.as_ref().is_none_or(valid_point)
                     && valid_point(&value.text_anchor)
                     && text_valid(&value.text, value.font_size)
             }

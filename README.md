@@ -9,6 +9,24 @@
 [![Swift](https://img.shields.io/badge/Swift-6.0%20%2F%20AppKit-f97316)](#技术架构)
 [![Rust](https://img.shields.io/badge/Rust-Stable%20StaticLib-b45309)](#技术架构)
 
+## Rust + GPUI 桌面预览 3.0.0-rc.4
+
+[预览版下载](https://github.com/AuraStill/Etch/releases) · [安装、权限与使用指南](docs/GPUI-QUICKSTART.md) · [实测数据](docs/GPUI-RC4.md)
+
+Apple Silicon 用户可将 **Etch Preview.app** 与稳定版 **Etch.app** 并排安装。预览包为本地临时签名，尚未公证。更新后若同名开关已开启仍提示录屏权限，请按指南核对预览版的授权条目。
+
+跨平台重构位于仓库根目录。运行 `cargo run --locked -p etch-desktop`，或在 macOS 上运行 `./scripts/build-gpui-macos.sh` 生成独立的 `target/release/Etch Preview.app`。首页点击「用示例练习全屏框选」可在不申请屏幕录制权限的情况下试用，点击右侧示例图可直接进入编辑器。
+
+截图时优先定位指针所在屏幕。框选前按 `Tab` 切屏，拖出选区后可原地标注，按 `Enter` 复制或按 `E` 继续编辑。全局截图默认使用 macOS `⌥ 空格`，Windows 和 X11 使用 `Ctrl Shift 5`，首页更换成功后会记住所选预设。Wayland 需在首页启用并按系统提示授权。
+
+框选后和独立编辑器都支持 `T` 写文字、`N` 拖出带引线的备注、`S` 连点编号。`Shift + Enter` 换行，`Enter` 完成输入。按 `V` 选中已有标注，双击可改字或为步骤补充说明。用 `[` / `]` 切换重叠标注，方向键微调，`Delete` 删除。编辑器平移使用 `G` 或鼠标中键。
+
+- 框选后、开始标注前按 `L` 进入双向长截图。可以手动滚动，也可在支持的桌面选择自动方向。空格暂停，Enter 完成。macOS 可拖动浮窗顶部移动预览，按 `Esc` 或 `⌘W` 确认退出。空白首页与选区在同一屏幕时直接进入编辑，有打开的文档时另开窗口。练习模式下用 ↑ ↓ 模拟页面移动。
+- 在框选、编辑器或钉图中按 `O` 识别文字。拖选、双击选词、回车校对。识别失败保留选区，按 `O` 重试，按 `Esc` 返回编辑。macOS 使用随包的 Vision 辅助程序，Windows 和 Linux 使用本机 Tesseract 与中英文语言包。识别前会额外遮住马赛克区域。
+- 工具栏「调色」可调整色相、饱和度、亮度与透明度。「历史与设置」可以选择默认字号、保存目录，按需开启最近三张图片的本机历史，或从旧版目录导入并撤销导入。
+
+macOS 的 DMG 打包命令是 `./scripts/package-gpui-macos.sh`。Windows 安装器与 Linux Debian 包的构建命令、模拟验证和实机限制见[平台与打包说明](docs/GPUI-ACCEPTANCE.md)。本轮双屏首帧、快捷键、长图内存与 OCR 结果见[rc.4 验收记录](docs/GPUI-RC4.md)。早期增长原因和修复对照见[rc.3](docs/GPUI-RC3.md)与[rc.2](docs/GPUI-RC2.md)。工程边界和操作说明见[迁移计划](docs/GPUI-MIGRATION.md)。开发前请读[工程标准](.agents/skills/etch-desktop/SKILL.md)。下文介绍仍可独立构建与发布的 macOS 2.4.1 版本。
+
 ---
 
 ## 核心特性

@@ -1,0 +1,5 @@
+source,width,height,ocr_marker_a,ocr_marker_b,ocr_marker_c,png_ink,tiff_ink,copy_status_ms,original_focus_ms
+controlled,1180,516,3,3,3,1941,1941,,
+controlled_focus,1180,516,3,3,3,1941,1941,16.689,16.764
+preview_9_practice,490,310,,,,1072,1072,,
+preview_10_synthetic_image,1180,516,3,3,3,960,960,,

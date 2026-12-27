@@ -49,6 +49,9 @@ public enum OCREngine {
         process.waitUntilExit()
         try Task.checkCancellation()
         if process.terminationReason == .exit, process.terminationStatus == 4 { return [] }
+        if process.terminationReason == .exit, process.terminationStatus == 7 {
+            throw NativeCaptureError.failed("系统文字识别服务未返回结果，请稍后重试或检查运行环境。")
+        }
         guard process.terminationReason == .exit, process.terminationStatus == 0,
               let lines = try? JSONDecoder().decode([RecognizedLine].self, from: data),
               lines.allSatisfy({ line in

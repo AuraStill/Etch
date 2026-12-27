@@ -1,0 +1,4 @@
+run,rounds,received,routed,final_scroll,peak_rss_bytes,peak_footprint_bytes,elapsed_s
+live,24,48,48,0,,,
+fixed,48,96,96,0,,,
+lifetime,24,48,48,0,211009536,275694696,35.34
